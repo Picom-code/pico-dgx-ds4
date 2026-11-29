@@ -1,5 +1,4 @@
-// Collectives for the four-box ring: host side. The DeepSeek engine's ring (its DESIGN.md decision 2 and
-// docs/ring.md), copied as this engine's own (docs/ring.md here says what differs).
+// Collectives for the four-box ring (DESIGN.md decision 2, docs/ring.md): host side.
 //
 // Every collective is an all-exchange: each rank's contribution reaches every other rank, the two
 // neighbours directly and the opposite rank through a neighbour's CPU proxy (half of it through
@@ -63,12 +62,10 @@ struct Options {
   std::string fleet;                   // the fleet file (ring_config.h); "": fleet.conf beside the executable
   int rank = -1;                       // -1: from the hostname (the fleet's RANK<r>_HOSTNAME)
   size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: 4 * kSlots * cap)
-  // TCP bootstrap port on the ring-link addresses: not the DeepSeek engine's 18620, so that a stray rank of
-  // either never bootstraps with the other's (the hello's magic would stop it anyway)
-  int port = 18660;
+  int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
-  // Pin the proxy thread. X925 cores 5-8 are for comm proxies (15: the engine's main thread, as
-  // in the DeepSeek engine); a sleeping core takes up to 433 us to wake, so the proxy spins. -1: no pin.
+  // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
+  // main thread); a sleeping core takes up to 433 us to wake, so the proxy spins. -1: no pin.
   int proxy_cpu = 5;
   // After this long without traffic the proxy polls every idle_poll_us instead of spinning, so an
   // idle engine does not burn a core; the first collective after that pays ~0.5 ms. 0: always spin.
@@ -89,6 +86,23 @@ struct Options {
   // slower (14.4 against 18.4 GB/s at 64 MiB): relays are store-and-forward, so a post's time follows
   // its larger relayed part over two hops, not the links' loads.
   int rs_slow_pct = 50;
+  // Direct mode, for fleets where every rank reaches every other in one hop (a switch): each rank also
+  // connects to the opposite rank and writes its contribution there itself, so no proxy relays anything
+  // and the opposite rank's data takes one hop instead of two. The buffers, the six flags, the device
+  // side and the order of every sum are unchanged, so results are the same bits. Every rank must agree
+  // (checked at the bootstrap). -1: from the environment (DSGB10_RING_DIRECT=1), off if unset.
+  // 2: also send a small contribution (below split_domains_from) to each neighbour as one write and one write of
+  // both flags, instead of two halves with a flag each (the halves existed so a relay could start early).
+  int direct = -1;
+  // Direct mode, reduce-scatter posts of split_domains_from bytes or more: how a neighbour's quarter is spread over
+  // the two PCI domains. 0 (today): the whole quarter on domain 1, so domain 0 carries 0.5 and domain 1 2.5 quarters
+  // of a post. 1: each neighbour's quarter in two halves, one per domain (1.5 quarters each). 2: next's quarter on
+  // domain 0, prev's on domain 1 (1.5 each, whole messages). Only the queue pair a byte travels on changes: the
+  // buffers, the flags and every sum are the same. -1: from the environment (DSGB10_RING_RSBAL), 0 if unset.
+  int rs_bal = -1;
+  // Proxy-side statistics per (op, size class), printed to stderr every stats_s seconds while there is traffic
+  // (diagnostics: every data chain is then signalled). -1: from the environment (DSGB10_COMM_STATS), 0 = off.
+  int stats_s = -1;
 };
 
 // Proxy-side timeline of one collective, CLOCK_MONOTONIC_RAW ns on this box (0: not seen).

@@ -1,8 +1,7 @@
-// The ring as cabled (docs/ring.md; the DeepSeek engine's docs/ring.md has the cabling): which device,
-// address and GID each rank uses towards each neighbour. None of it is compiled in: it comes from the fleet
-// file, read at run time by comm::fleet() below. This configuration has no fleet file of its own yet: it
-// reads the DeepSeek engine's (ds41f-4xgx10-switchless/fleet/homelab.conf, the same four boxes), which the
-// engine's CMakeLists.txt copies beside the binaries as fleet.conf and run4.sh installs beside its copies. Every box uses the same device names: port 0 (f0) faces the next rank,
+// The ring as cabled (docs/ring.md): which device, address and GID each rank uses towards each
+// neighbour, and where each box keeps its files. None of it is compiled in: it comes from the fleet
+// file (fleet/homelab.conf is this project's own; README.md, "How to use"), read at run
+// time by comm::fleet() below. Every box uses the same device names: port 0 (f0) faces the next rank,
 // port 1 (f1) the previous one; "domain" 0 is PCI domain 0 (rocep1s0f* here), domain 1 is PCI domain 2
 // (roceP2p1s0f*). Each (port, domain) pair is its own subnet per link.
 #pragma once
@@ -20,10 +19,16 @@ struct RankAddr {
   std::string ssh;                 // RANK<r>_SSH: how rank 0's scripts reach it (unused by the engine)
   std::string next_ip[kDomains];   // RANK<r>_NEXT_IP<d>: this rank's address on the link to rank+1
   std::string prev_ip[kDomains];   // RANK<r>_PREV_IP<d>: this rank's address on the link to rank-1
-  // The DeepSeek engine's per-rank keys, read (unknown keys are errors) and unused here: RANK<r>_WEIGHTS,
-  // _HASHMAP, _ENGRAM, _SPILL as written (fleet_path expands them: {rank}, ~/), _ENGRAM_READ_BATCH (1 when
-  // absent). This engine's own keys come with its own fleet file.
+  // RANK<r>_NEXT_DEV<d>, RANK<r>_PREV_DEV<d> (optional): this box's devices facing rank+1 and rank-1,
+  // for a ring whose boxes are not all cabled f0 -> f1; absent, the fleet-wide NEXT_DEV<d>/PREV_DEV<d>.
+  std::string next_dev[kDomains];
+  std::string prev_dev[kDomains];
+  // RANK<r>_WEIGHTS, _HASHMAP, _ENGRAM (the shards' directory), _SPILL, as written (fleet_path expands
+  // them: {rank}, ~/)
   std::string weights, hashmap, engram, spill;
+  // RANK<r>_ENGRAM_READ_BATCH (1 when absent): the Engram store submits its SSD reads in multiples of
+  // this, padded with discarded reads (engram::StoreConfig::read_batch): 8 for an SSD that signals
+  // completions 8 at a time. It moves no result.
   int engram_read_batch = 1;
 };
 

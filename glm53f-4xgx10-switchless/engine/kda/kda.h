@@ -93,4 +93,8 @@ void prefill(const LayerW& w, State& st, int layer, int slot, Scratch& sc,
              const __nv_bfloat16* x, int T,
              float* y_partial, cudaStream_t stream);
 
+void linear_mat(const Mat& w, const __nv_bfloat16* x, int M, float* y, int ldy, cudaStream_t stream);
+struct LinearBatchItem { Mat w; float* y; int ldy; };
+void linear_batch(const __nv_bfloat16* x, int M, int K, const LinearBatchItem* items, int n, cudaStream_t stream);
+
 }  // namespace kda

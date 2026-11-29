@@ -1123,4 +1123,15 @@ void prefill(const LayerW& w, State& st, int layer, int slot, Scratch& sc,
   launch_linear_multi(sc.o_normed, T, kRankCh, &o_seg, 1, stream);
 }
 
+void linear_mat(const Mat& w, const __nv_bfloat16* x, int M, float* y, int ldy, cudaStream_t stream) {
+  GemvSeg seg{w.w, w.s, y, w.N, ldy, 0, w.fmt};
+  launch_linear_multi(x, M, w.K, &seg, 1, stream);
+}
+void linear_batch(const __nv_bfloat16* x, int M, int K, const LinearBatchItem* items, int n, cudaStream_t stream) {
+  GemvSeg segs[8];
+  for (int i = 0; i < n; ++i)
+    segs[i] = {items[i].w.w, items[i].w.s, items[i].y, items[i].w.N, items[i].ldy, 0, items[i].w.fmt};
+  launch_linear_multi(x, M, K, segs, n, stream);
+}
+
 }  // namespace kda
