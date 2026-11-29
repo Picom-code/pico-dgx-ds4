@@ -76,6 +76,14 @@ struct GlwWriter {
     write_raw(name, tiled.data(), tiled.size(), glw::kBF16T, rows, cols);
   }
 
+  void write_fp8_b128(const std::string& name, const std::vector<uint16_t>& data, uint32_t rows, uint32_t cols) {
+    std::vector<uint8_t> q((size_t)rows * cols);
+    std::vector<float> s((size_t)(rows / 128) * (cols / 128));
+    kda::quant_pack_fp8_b128(data.data(), (int)rows, (int)cols, q.data(), s.data());
+    write_raw(name, q.data(), q.size(), glw::kFP8_B128, rows, cols);
+    write_raw(name + ".s", s.data(), s.size() * sizeof(float), glw::kF32, rows / 128, cols / 128);
+  }
+
   void finish(uint32_t rank) {
     const uint64_t toc_off = align_up(cur, glw::kAlign);
     if (toc_off > cur) {
@@ -104,18 +112,25 @@ int main(int argc, char** argv) {
   std::string ckpt = "/srv/spark-llm/models/glm53-flash-dflash2-bf582e4e";
   std::string out_dir = "/srv/spark-llm/models/glm53-flash-pico";
   int rank = 0;
+  bool use_fp8 = true;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--ckpt" && i + 1 < argc) ckpt = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
     else if (a == "--rank" && i + 1 < argc) rank = std::stoi(argv[++i]);
+    else if (a == "--bf16") use_fp8 = false;
+    else if (a == "--fp8") use_fp8 = true;
   }
   dsw::Checkpoint ck = dsw::Checkpoint::open(ckpt);
   const std::string out_path = out_dir + "/dflash2_rank" + std::to_string(rank) + ".glw";
   GlwWriter w(out_path);
+  auto write_mat = [&](const std::string& name, const std::vector<uint16_t>& data, uint32_t rows, uint32_t cols) {
+    if (use_fp8 && (rows % 128) == 0 && (cols % 128) == 0) w.write_fp8_b128(name, data, rows, cols);
+    else w.write_bf16_tiled(name, data, rows, cols);
+  };
 
   auto fc = read_bf16(ck, "fc.weight");
-  w.write_bf16_tiled("fc", slice_cols(fc, 4096, 20480, rank * 5120, 5120), 4096, 5120);
+  write_mat("fc", slice_cols(fc, 4096, 20480, rank * 5120, 5120), 4096, 5120);
   w.write_bf16("hidden_norm", read_bf16(ck, "hidden_norm.weight"), 1, 4096);
   w.write_bf16("norm", read_bf16(ck, "norm.weight"), 1, 4096);
 
@@ -129,27 +144,27 @@ int main(int argc, char** argv) {
     w.write_bf16(dp + "in_norm",    read_bf16(ck, sp + "input_layernorm.weight"), 1, 4096);
     w.write_bf16(dp + "post_norm",  read_bf16(ck, sp + "post_attention_layernorm.weight"), 1, 4096);
     w.write_bf16(dp + "aconv.base", read_bf16(ck, sp + "attention_conv.base_kernel"), 4, 4096);
-    w.write_bf16_tiled(dp + "aconv.proj", read_bf16(ck, sp + "attention_conv.kernel_projection.weight"), 1024, 4096);
+    write_mat(dp + "aconv.proj", read_bf16(ck, sp + "attention_conv.kernel_projection.weight"), 1024, 4096);
     w.write_bf16(dp + "mconv.base", read_bf16(ck, sp + "mlp_conv.base_kernel"), 4, 4096);
-    w.write_bf16_tiled(dp + "mconv.proj", read_bf16(ck, sp + "mlp_conv.kernel_projection.weight"), 1024, 4096);
+    write_mat(dp + "mconv.proj", read_bf16(ck, sp + "mlp_conv.kernel_projection.weight"), 1024, 4096);
 
     auto q = read_bf16(ck, sp + "self_attn.q_proj.weight");
     auto k = read_bf16(ck, sp + "self_attn.k_proj.weight");
     auto v = read_bf16(ck, sp + "self_attn.v_proj.weight");
     auto o = read_bf16(ck, sp + "self_attn.o_proj.weight");
-    w.write_bf16_tiled(dp + "q", slice_rows(q, 4096, rank * 1024, 1024), 1024, 4096);
-    w.write_bf16_tiled(dp + "k", slice_rows(k, 4096, rank * 256,  256),  256,  4096);
-    w.write_bf16_tiled(dp + "v", slice_rows(v, 4096, rank * 256,  256),  256,  4096);
-    w.write_bf16_tiled(dp + "o", slice_cols(o, 4096, 4096, rank * 1024, 1024), 4096, 1024);
+    write_mat(dp + "q", slice_rows(q, 4096, rank * 1024, 1024), 1024, 4096);
+    write_mat(dp + "k", slice_rows(k, 4096, rank * 256,  256),  256,  4096);
+    write_mat(dp + "v", slice_rows(v, 4096, rank * 256,  256),  256,  4096);
+    write_mat(dp + "o", slice_cols(o, 4096, 4096, rank * 1024, 1024), 4096, 1024);
     w.write_bf16(dp + "q_norm", read_bf16(ck, sp + "self_attn.q_norm.weight"), 1, 128);
     w.write_bf16(dp + "k_norm", read_bf16(ck, sp + "self_attn.k_norm.weight"), 1, 128);
 
     auto g = read_bf16(ck, sp + "mlp.gate_proj.weight");
     auto u = read_bf16(ck, sp + "mlp.up_proj.weight");
     auto d = read_bf16(ck, sp + "mlp.down_proj.weight");
-    w.write_bf16_tiled(dp + "gate", slice_rows(g, 4096, rank * 3072, 3072), 3072, 4096);
-    w.write_bf16_tiled(dp + "up",   slice_rows(u, 4096, rank * 3072, 3072), 3072, 4096);
-    w.write_bf16_tiled(dp + "down", slice_cols(d, 4096, 12288, rank * 3072, 3072), 4096, 3072);
+    write_mat(dp + "gate", slice_rows(g, 4096, rank * 3072, 3072), 3072, 4096);
+    write_mat(dp + "up",   slice_rows(u, 4096, rank * 3072, 3072), 3072, 4096);
+    write_mat(dp + "down", slice_cols(d, 4096, 12288, rank * 3072, 3072), 4096, 3072);
   }
   w.finish((uint32_t)rank);
   return 0;

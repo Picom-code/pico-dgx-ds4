@@ -261,6 +261,9 @@ struct Slot {
   uint64_t draft_steps = 0;
   uint64_t draft_verified = 0;
   uint64_t draft_accepted = 0;
+  // Online Adaptive-K per-slot conditional acceptance rates c[0..6] and active draft count
+  float ak_c[7] = {0.72f, 0.65f, 0.58f, 0.52f, 0.48f, 0.44f, 0.40f};
+  int ak_k = 4;
 };
 
 // ---- Local rank execution state (all 4 ranks hold identical model + drafter + ckpt buffers!) ----
@@ -668,6 +671,13 @@ int main(int argc, char** argv) {
   const bool copy_on = srv::CopyKnobs::get().on != 0;
   const int copy_max_rows = std::min(glm53f::kMaxRows, srv::CopyKnobs::get().rows);
   const bool end_early = !(std::getenv("GLM53F_END_EARLY") && std::string(std::getenv("GLM53F_END_EARLY")) == "0");
+  int fixed_draft_k = 0;
+  if (const char* fk = std::getenv("GLM53F_DRAFT_K"); fk && fk[0] >= '1' && fk[0] <= '7') {
+    fixed_draft_k = fk[0] - '0';
+  }
+  float ak_global_c[7] = {0.72f, 0.65f, 0.58f, 0.52f, 0.48f, 0.44f, 0.40f};
+  // Measured online per-K round cost (ms) on 4x GB10 (initialized from bench_experts physics)
+  float ak_cost_ms[8] = {24.5f, 26.5f, 29.5f, 34.0f, 38.5f, 43.0f, 47.0f, 52.0f};
 
   comm::Options cop;
   cop.fleet = fleet;
@@ -980,6 +990,8 @@ int main(int argc, char** argv) {
     s.draft_steps = 0;
     s.draft_verified = 0;
     s.draft_accepted = 0;
+    for (int i = 0; i < 7; ++i) s.ak_c[i] = ak_global_c[i];
+    s.ak_k = fixed_draft_k > 0 ? fixed_draft_k : 4;
     return true;
   };
 
@@ -1273,10 +1285,11 @@ int main(int argc, char** argv) {
         }
       }
 
-      // DFlash2 speculative step (fused single-broadcast propose+verify+commit+ingest!)
+      // DFlash2 speculative step (fused single-broadcast + online Adaptive-K in {2,3,4,5,7}!)
       if (!did_spec && use_dflash2 && s.dflash_valid && can_emit >= 2 &&
           ensure_pages(s, s.pos + dflash2::kBlockSize + 2)) {
-        const int nd = std::min(dflash2::kDraftSteps, can_emit - 1);
+        const int want_k = fixed_draft_k > 0 ? fixed_draft_k : s.ak_k;
+        const int nd = std::min(want_k, std::min(dflash2::kDraftSteps, can_emit - 1));
         const int M = 1 + nd;
 
         glm53f::Sampling sp;
@@ -1300,13 +1313,54 @@ int main(int argc, char** argv) {
         wr.put(sp);
         wr.put(dsc);
         std::vector<int32_t> committed;
+        const uint64_t tr0 = now_us();
         dispatch(wr, &committed);
+        const float round_ms = (float)(now_us() - tr0) / 1000.0f;
 
         const int commit_n = (int)committed.size();
         const int matched = std::max(0, commit_n - 1);
         s.draft_steps += 1;
         s.draft_verified += (uint64_t)nd;
         s.draft_accepted += (uint64_t)matched;
+
+        // Online Adaptive-K update (100% lossless: only tunes draft count K in {2,3,4,5,7})
+        if (fixed_draft_k == 0 && nd >= 2 && nd <= 7) {
+          if (round_ms > 10.0f && round_ms < 120.0f) {
+            ak_cost_ms[nd] = 0.85f * ak_cost_ms[nd] + 0.15f * round_ms;
+          }
+          constexpr float kAlpha = 0.25f;
+          constexpr float kGAlpha = 0.05f;
+          for (int i = 0; i < matched && i < nd; ++i) {
+            s.ak_c[i] = (1.f - kAlpha) * s.ak_c[i] + kAlpha * 1.0f;
+            ak_global_c[i] = (1.f - kGAlpha) * ak_global_c[i] + kGAlpha * 1.0f;
+          }
+          if (matched < nd) {
+            s.ak_c[matched] = (1.f - kAlpha) * s.ak_c[matched];
+            ak_global_c[matched] = (1.f - kGAlpha) * ak_global_c[matched];
+            for (int i = matched + 1; i < 7; ++i) {
+              s.ak_c[i] = 0.90f * s.ak_c[i] + 0.10f * std::min(s.ak_c[i - 1], ak_global_c[i]);
+            }
+          } else {
+            // Accepted all nd drafts: lift untested deeper positions so K climbs quickly on code/lists
+            for (int i = nd; i < 7; ++i) {
+              const float target = std::min(0.95f, std::max(ak_global_c[i], s.ak_c[nd - 1] * 0.92f));
+              s.ak_c[i] = 0.70f * s.ak_c[i] + 0.30f * target;
+            }
+          }
+          static constexpr int kCands[5] = {2, 3, 4, 5, 7};
+          auto score_k = [&](int k) {
+            float exp_tok = 1.0f, surv = 1.0f;
+            for (int i = 0; i < k; ++i) { surv *= s.ak_c[i]; exp_tok += surv; }
+            return exp_tok / std::max(ak_cost_ms[k], 1.0f);
+          };
+          int best_k = s.ak_k;
+          float best_s = score_k(best_k) * 1.02f;  // 2% hysteresis margin
+          for (int k : kCands) {
+            float sc = score_k(k);
+            if (sc > best_s) { best_s = sc; best_k = k; }
+          }
+          s.ak_k = best_k;
+        }
 
         std::vector<int32_t> emit;
         fe::DoneReason done_r = fe::kStop;

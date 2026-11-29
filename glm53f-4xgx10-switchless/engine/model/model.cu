@@ -247,18 +247,19 @@ void Model::run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefi
       dense_nvfp4_mlp(lb.dense, d_sub_in_, M, d_dense_h_, d_part_, st);
     } else {
       kda::linear_mat(lb.moe.gate_w, d_sub_in_, M, d_gate_logits_, gx::kE, st);
-      gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
       kda::LinearBatchItem sh_in[2] = {{lb.moe.sh_g, d_sh_g_, gx::kI}, {lb.moe.sh_u, d_sh_u_, gx::kI}};
       kda::linear_batch(d_sub_in_, M, kH, sh_in, 2, st);
       swiglu_clamp_bf16(d_sh_g_, d_sh_u_, M * gx::kI, d_sh_h_, st);
       kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
       if (M <= gx::kMaxRows) {
         gx::DecodeCfg dcfg;
-        dcfg.up = 0; dcfg.down = 3; dcfg.pdl = false;
-        gx::moe_decode(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_dec_ws_, d_part_, nullptr, st, dcfg);
+        dcfg.up = 0; dcfg.down = 4; dcfg.pdl = true; dcfg.dyn = true; dcfg.xpf = true;
+        dcfg.logits = d_gate_logits_; dcfg.bias = lb.moe.gate_b;
+        gx::moe_decode(lb.moe.routed, d_sub_in_, nullptr, nullptr, M, d_moe_dec_ws_, d_part_, nullptr, st, dcfg);
       } else {
+        gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
         gx::PrefillCfg pcfg;
-        pcfg.shared = false; pcfg.up = 0; pcfg.down = 1;
+        pcfg.shared = false; pcfg.up = 1; pcfg.down = 1;
         gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
       }
       add_f32_inplace(d_part_, d_ys_, M * kH, st);

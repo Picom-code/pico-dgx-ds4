@@ -12,10 +12,15 @@ kda::Mat bind_bf16(const glw::RankWeights& rw, const std::string& name) {
   const auto& e = rw.entry(name);
   kda::Mat m;
   m.w = rw.ptr_as<uint8_t>(name);
-  m.s = nullptr;
   m.N = (int)e.rows;
   m.K = (int)e.cols;
-  m.fmt = kda::kDenseBF16;
+  if (e.fmt == glw::kFP8_B128) {
+    m.s = rw.ptr_as<float>(name + ".s");
+    m.fmt = kda::kDenseFP8;
+  } else {
+    m.s = nullptr;
+    m.fmt = kda::kDenseBF16;
+  }
   return m;
 }
 
