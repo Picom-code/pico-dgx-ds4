@@ -1,6 +1,7 @@
 // Lightweight zero-idle-GPU TCP control bus: rank 0 broadcasts engine commands to ranks 1..3.
 #pragma once
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -42,7 +43,7 @@ inline bool write_exact(int fd, const void* buf, size_t n) {
 
 inline std::string parse_rank0_ip(const std::string& fleet_path) {
   std::ifstream ifs(fleet_path);
-  std::string line;
+  std::string line, hostname, fallback;
   while (std::getline(ifs, line)) {
     auto eq = line.find('=');
     if (eq == std::string::npos) continue;
@@ -50,9 +51,11 @@ inline std::string parse_rank0_ip(const std::string& fleet_path) {
     while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
     while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
-    if (k == "RANK0_NEXT_IP0" || k == "RANK0_IP" || k == "HOST0" || k == "IP0" || k == "RANK0") return v;
+    if (k == "RANK0_HOSTNAME") hostname = v;
+    else if (fallback.empty() && (k == "RANK0_NEXT_IP0" || k == "RANK0_IP" || k == "HOST0" || k == "IP0" || k == "RANK0")) fallback = v;
   }
-  return "127.0.0.1";
+  if (!hostname.empty()) return hostname;
+  return fallback.empty() ? "127.0.0.1" : fallback;
 }
 
 class CmdBus {
@@ -87,12 +90,19 @@ class CmdBus {
       ::close(srv);
       fprintf(stderr, "[rank 0] CmdBus connected %d workers on :%d\n", nranks - 1, port);
     } else {
-      for (int tries = 0; tries < 600; ++tries) {
+      struct addrinfo hints{}, *res = nullptr;
+      hints.ai_family = AF_INET;
+      hints.ai_socktype = SOCK_STREAM;
+      std::string port_str = std::to_string(port);
+      if (::getaddrinfo(rank0_ip.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        fprintf(stderr, "[rank %d] CmdBus failed to resolve %s:%d\n", rank, rank0_ip.c_str(), port);
+        std::abort();
+      }
+      sockaddr_in addr{};
+      std::memcpy(&addr, res->ai_addr, sizeof(addr));
+      ::freeaddrinfo(res);
+      for (int tries = 0; tries < 6000; ++tries) {
         int c = ::socket(AF_INET, SOCK_STREAM, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons((uint16_t)port);
-        ::inet_pton(AF_INET, rank0_ip.c_str(), &addr.sin_addr);
         if (::connect(c, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
           int one = 1;
           ::setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
