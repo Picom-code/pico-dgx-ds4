@@ -8,6 +8,9 @@
 Covers the OpenAI surface pi uses: models, auth, streaming and not, reasoning_content, tool calls
 and a tool-result turn (with prefix reuse reported in cached_tokens), usage, stop strings,
 max_tokens, the loop guard, bad requests, a client that disconnects, and concurrent requests.
+And the Anthropic Messages API Claude Code uses: x-api-key, /v1/messages streamed and not (thinking,
+text and tool_use blocks, stop reasons, usage with cache_read_input_tokens), a tool_result turn that
+reuses the whole previous turn, count_tokens and Anthropic-shaped errors.
 """
 import http.client
 import json
@@ -71,6 +74,118 @@ def stream(body, read_events=None):
             return events
     c.close()
     return events
+
+
+def anthropic(path, body, key=KEY, stream=False):
+    """POST to an Anthropic route with x-api-key: (status, JSON), or for a stream (status, [(event, data)])."""
+    c = conn()
+    c.request("POST", path, body=json.dumps(body),
+              headers={"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+    r = c.getresponse()
+    if not stream or r.status != 200:
+        data = r.read()
+        c.close()
+        return r.status, json.loads(data)
+    events, name = [], None
+    while True:
+        line = r.fp.readline()
+        if not line:
+            break
+        line = line.decode().rstrip("\r\n")
+        if line.startswith("event:"):
+            name = line[6:].strip()
+        elif line.startswith("data:"):
+            data = json.loads(line[5:].strip())
+            if data.get("type") != name:
+                check(False, f"the event name {name} is the data's type {data.get('type')}")
+            events.append((name, data))
+            if name in ("message_stop", "error"):
+                break
+    c.close()
+    return 200, events
+
+
+def anthropic_message(events):
+    """The message a client (the SDK's accumulator) builds from a stream's events."""
+    msg = None
+    for name, e in events:
+        if name == "message_start":
+            msg = e["message"]
+        elif name == "content_block_start":
+            assert e["index"] == len(msg["content"]), e
+            msg["content"].append(dict(e["content_block"], _json=""))
+        elif name == "content_block_delta":
+            b, d = msg["content"][e["index"]], e["delta"]
+            if d["type"] == "text_delta":
+                b["text"] += d["text"]
+            elif d["type"] == "thinking_delta":
+                b["thinking"] += d["thinking"]
+            elif d["type"] == "signature_delta":
+                b["signature"] = d["signature"]
+            elif d["type"] == "input_json_delta":
+                b["_json"] += d["partial_json"]
+        elif name == "content_block_stop":
+            b = msg["content"][e["index"]]
+            if b["type"] == "tool_use":
+                b["input"] = json.loads(b["_json"] or "{}")
+        elif name == "message_delta":
+            msg.update(e["delta"])
+            msg["usage"].update(e["usage"])
+    for b in msg["content"]:
+        b.pop("_json", None)
+    return msg
+
+
+def anthropic_checks():
+    tools = [{"name": "read", "description": "Read a file", "input_schema": TOOLS[0]["function"]["parameters"]}]
+    system = [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1; cch=00001;"},
+              {"type": "text", "text": SYSTEM["content"], "cache_control": {"type": "ephemeral"}}]
+    s, b = anthropic("/v1/messages", {"model": "claude-x", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}, key="wrong")
+    check(s == 401 and b["type"] == "error" and b["error"]["type"] == "authentication_error", "anthropic: a wrong x-api-key is rejected, as an Anthropic error")
+    s, b = anthropic("/v1/messages", {"model": "claude-x", "max_tokens": 100, "system": system,
+                                      "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello there"}]}]})
+    check(s == 200 and b["type"] == "message" and b["model"] == "claude-x" and b["id"].startswith("msg_"), "anthropic: non-streaming message")
+    check(b["content"] == [{"type": "text", "text": "Mock reply to: Hello there"}] and b["stop_reason"] == "end_turn", "anthropic: a text block and end_turn")
+    check(b["usage"]["output_tokens"] > 0 and b["usage"]["input_tokens"] + b["usage"]["cache_read_input_tokens"] > 0, f"anthropic: usage {b['usage']}")
+
+    # a tool loop with thinking, streamed: turn 1 calls the tool, turn 2 answers from its result
+    msgs = [{"role": "user", "content": 'Look at it. MOCK_TOOL read {"path": "/etc/motd"}'}]
+    body = {"model": "claude-x", "max_tokens": 500, "stream": True, "system": system, "tools": tools,
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "messages": msgs}
+    s, ev = anthropic("/v1/messages", body, stream=True)
+    names = [n for n, _ in ev]
+    check(s == 200 and names[0] == "message_start" and names[-2:] == ["message_delta", "message_stop"], f"anthropic: stream event order {names[:3]}...{names[-2:]}")
+    m1 = anthropic_message(ev)
+    kinds = [b["type"] for b in m1["content"]]
+    check(kinds == ["thinking", "text", "tool_use"] and m1["content"][0]["thinking"] and m1["content"][0]["signature"], f"anthropic: thinking, text and tool_use blocks ({kinds})")
+    tu = m1["content"][-1]
+    check(tu["name"] == "read" and tu["input"] == {"path": "/etc/motd"} and tu["id"].startswith("toolu_"), "anthropic: the tool call's name and input")
+    check(m1["stop_reason"] == "tool_use", "anthropic: stop_reason tool_use")
+    msgs += [{"role": "assistant", "content": m1["content"]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tu["id"], "content": [{"type": "text", "text": "Welcome!"}]}]}]
+    # the billing header changes from request to request; it must not cost the prefix
+    system[0]["text"] = "x-anthropic-billing-header: cc_version=1; cch=99999;"
+    s, m2 = anthropic("/v1/messages", dict(body, stream=False, messages=msgs))
+    turn1 = m1["usage"]["input_tokens"] + m1["usage"]["cache_read_input_tokens"] + m1["usage"]["output_tokens"]
+    check(s == 200 and "Welcome!" in m2["content"][-1]["text"] and m2["stop_reason"] == "end_turn", "anthropic: tool_result turn answered")
+    check(m2["usage"]["cache_read_input_tokens"] >= turn1 - 1,
+          f"anthropic: tool_result turn reuses the whole previous turn (cache_read {m2['usage']['cache_read_input_tokens']}, previous turn {turn1})")
+    s, n = anthropic("/v1/messages/count_tokens", {"model": "claude-x", "system": system, "tools": tools,
+                                                   "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "messages": msgs})
+    check(s == 200 and n["input_tokens"] == m2["usage"]["input_tokens"] + m2["usage"]["cache_read_input_tokens"],
+          f"anthropic: count_tokens is the prompt the message was answered with ({n})")
+
+    # stop sequences, max_tokens, errors
+    s, b = anthropic("/v1/messages", {"model": "m", "max_tokens": 100, "stop_sequences": ["there"], "messages": [{"role": "user", "content": "Hello there"}]})
+    check(s == 200 and b["stop_reason"] == "stop_sequence" and b["stop_sequence"] == "there" and b["content"][0]["text"] == "Mock reply to: Hello ",
+          "anthropic: stop_sequence names the stop string")
+    s, b = anthropic("/v1/messages", {"model": "m", "max_tokens": 3, "messages": [{"role": "user", "content": "MOCK_LONG 50"}]})
+    check(s == 200 and b["stop_reason"] == "max_tokens" and b["usage"]["output_tokens"] == 3, "anthropic: max_tokens")
+    for bad, what in (({"model": "m", "messages": [{"role": "user", "content": "x"}]}, "no max_tokens"),
+                      ({"model": "m", "max_tokens": 5, "messages": []}, "no messages"),
+                      ({"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "thinking": {"type": "sometimes"}}, "a bad thinking type")):
+        s, b = anthropic("/v1/messages", bad)
+        check(s == 400 and b.get("type") == "error" and b["error"]["type"] == "invalid_request_error", f"anthropic: 400 for {what}")
 
 
 def collect(events):
@@ -236,6 +351,8 @@ def main():
     [t.start() for t in th]
     [t.join() for t in th]
     check(all(r and r["finish"] == "stop" and r["content"].count("word") == 100 for r in results), f"8 concurrent streams ({time.time() - t0:.1f} s)")
+
+    anthropic_checks()
 
     print(f"{len(FAILS)} failures")
     sys.exit(1 if FAILS else 0)

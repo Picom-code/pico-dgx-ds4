@@ -234,6 +234,26 @@ load equal to v2.0's.
 
 Tables and method: [docs/speed-bench.md](ds41f-4xgx10-switchless/docs/speed-bench.md), "16 streams with `DSGB10_END_EARLY=1`".
 
+## v2.9 The Anthropic Messages API (frontend; issue #42)
+
+dsfront answers `POST /v1/messages` (streamed and not) and `POST /v1/messages/count_tokens`, so Claude Code
+reaches the endpoint with `ANTHROPIC_BASE_URL` alone, without a proxy. A request is translated into the chat
+route's and answered by the same pipeline; only the answer is written differently.
+
+| Change | Default | Notes |
+|---|---|---|
+| `/v1/messages`: thinking, text and `tool_use` blocks, `tool_result` turns, Anthropic stop reasons, usage and SSE events (`ping` while waiting) | on | `thinking` `enabled` / `adaptive` / `disabled` and `output_config.effort` (or the tier of `budget_tokens`) map onto the existing thinking and effort rules |
+| Reasoning goes out in thinking blocks and comes back as `reasoning_content` | on | a tool-result turn reuses the whole previous turn (`cache_read_input_tokens`); Claude Code's per-request `x-anthropic-billing-header` system part is dropped so it does not break the reuse |
+| `/v1/messages/count_tokens` | on | tokenises the prompt the request would get; no engine work |
+| The key is also read from `x-api-key` | on | on every route; `Authorization: Bearer` works as before |
+| `/v1/models` carries Anthropic's fields beside OpenAI's | on | OpenAI clients see extra fields only |
+
+The chat route is unchanged: same answers, same stream bytes (`tools/smoke_test.py`'s OpenAI checks pass as
+before). Not supported: forcing a tool call (`tool_choice` `any` / `tool` offer the tools as `auto` does), server
+tools, PDF documents, images inside tool results (a placeholder text). Details: [docs/anthropic.md](ds41f-4xgx10-switchless/docs/anthropic.md).
+Tested with `cargo test`, the smoke test against `dsfront mock-engine`, the Anthropic Python SDK, and Claude Code
+itself (a tool loop) against the mock engine.
+
 ## v2.6 Credits
 
 Thinking options, 100-image requests and video input are pull requests #4, #5 and #6 by MiaAI-Lab, merged with
