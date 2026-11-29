@@ -123,16 +123,16 @@ def load():
 
     vcfg = Glm5NextVisionConfig(**vc_dict)
     vcfg._attn_implementation = os.environ.get("GLM53_VISION_ATTN", "sdpa")
-    with torch.device("meta"):
-        vit = Glm5NextVisionModel(vcfg)
-    vit = vit.to_empty(device="cuda").to(torch.bfloat16)
+    # Instantiate on CPU (not meta+to_empty!) so non-persistent buffers like rotary_pos_emb.inv_freq
+    # are properly initialized before loading state_dict.
+    vit = Glm5NextVisionModel(vcfg)
 
     sd = {}
     single = os.path.join(a.model, "vision.safetensors")
     if os.path.exists(single):
-        with safe_open(single, framework="pt", device="cuda") as f:
+        with safe_open(single, framework="pt", device="cpu") as f:
             for k in f.keys():
-                sd[k] = f.get_tensor(k).to(torch.bfloat16)
+                sd[k] = f.get_tensor(k)
     else:
         idx_path = os.path.join(a.model, "model.safetensors.index.json")
         idx = json.load(open(idx_path))["weight_map"]
@@ -141,13 +141,13 @@ def load():
             if k.startswith("model.visual."):
                 by_file.setdefault(fn, []).append(k)
         for fn, keys in sorted(by_file.items()):
-            with safe_open(os.path.join(a.model, fn), framework="pt", device="cuda") as f:
+            with safe_open(os.path.join(a.model, fn), framework="pt", device="cpu") as f:
                 for k in keys:
-                    sd[k[len("model.visual."):]] = f.get_tensor(k).to(torch.bfloat16)
+                    sd[k[len("model.visual."):]] = f.get_tensor(k)
 
     missing, unexpected = vit.load_state_dict(sd, strict=True)
     assert not missing and not unexpected, (missing, unexpected)
-    vit.eval()
+    vit = vit.to(device="cuda", dtype=torch.bfloat16).eval()
     torch.cuda.synchronize()
     _model = vit
     log(f"loaded glm5_next_vision ({len(sd)} tensors, dim={_out_dim}, attn={vcfg._attn_implementation}) "
