@@ -389,7 +389,8 @@ __global__ void __launch_bounds__(256) k_kda_conv_decode(
     const float* __restrict__ qp, const float* __restrict__ kp, const float* __restrict__ vp,
     const float* __restrict__ wq, const float* __restrict__ wk, const float* __restrict__ wv,
     float* __restrict__ conv_state, const int* __restrict__ row_slot, int M,
-    float* __restrict__ qc, float* __restrict__ kc, float* __restrict__ vc) {
+    float* __restrict__ qc, float* __restrict__ kc, float* __restrict__ vc,
+    float* __restrict__ conv_end_out = nullptr) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= 3 * kRankCh) return;
   const int stream = idx / kRankCh, ch = idx % kRankCh;
@@ -403,7 +404,7 @@ __global__ void __launch_bounds__(256) k_kda_conv_decode(
   for (int m = 0; m < M; ++m) {
     const int sl = row_slot ? row_slot[m] : 0;
     if (sl != cur_slot) {
-      if (cur_slot >= 0) {
+      if (cur_slot >= 0 && !conv_end_out) {
         float* sb = sb_of(cur_slot);
         sb[0 * kRankCh + ch] = h0; sb[1 * kRankCh + ch] = h1; sb[2 * kRankCh + ch] = h2;
       }
@@ -416,7 +417,7 @@ __global__ void __launch_bounds__(256) k_kda_conv_decode(
     h0 = h1; h1 = h2; h2 = x;
   }
   if (cur_slot >= 0) {
-    float* sb = sb_of(cur_slot);
+    float* sb = conv_end_out ? (conv_end_out + (size_t)stream * kHist * kRankCh) : sb_of(cur_slot);
     sb[0 * kRankCh + ch] = h0; sb[1 * kRankCh + ch] = h1; sb[2 * kRankCh + ch] = h2;
   }
 }
@@ -501,7 +502,7 @@ __global__ void __launch_bounds__(256) k_kda_step_decode(
     const float* __restrict__ qc, const float* __restrict__ kc, const float* __restrict__ vc,
     const float* __restrict__ g_log, const float* __restrict__ b_out,
     float* __restrict__ S_base, const int* __restrict__ row_slot, int M,
-    float* __restrict__ o_raw) {
+    float* __restrict__ o_raw, float* __restrict__ S_end_out = nullptr) {
   constexpr int VB = 32, KP = 8, KW = kDim / KP;
   const int h = blockIdx.x, v0 = blockIdx.y * VB;
   const int tid = threadIdx.x, kp = tid / VB, vi = tid % VB, k0 = kp * KW;
@@ -517,7 +518,7 @@ __global__ void __launch_bounds__(256) k_kda_step_decode(
     for (int i = 0; i < KW; ++i) Sreg[i] = p[(size_t)(k0 + i) * kDim + (v0 + vi)];
   };
   auto store_S = [&](int sl) {
-    float* p = S_base + ((size_t)sl * kHeads + h) * kDim * kDim;
+    float* p = S_end_out ? (S_end_out + (size_t)h * kDim * kDim) : (S_base + ((size_t)sl * kHeads + h) * kDim * kDim);
 #pragma unroll
     for (int i = 0; i < KW; ++i) p[(size_t)(k0 + i) * kDim + (v0 + vi)] = Sreg[i];
   };
@@ -525,7 +526,7 @@ __global__ void __launch_bounds__(256) k_kda_step_decode(
   for (int m = 0; m < M; ++m) {
     const int sl = row_slot ? row_slot[m] : 0;
     if (sl != cur_slot) {
-      if (cur_slot >= 0) store_S(cur_slot);
+      if (cur_slot >= 0 && !S_end_out) store_S(cur_slot);
       cur_slot = sl;
       load_S(cur_slot);
     }
@@ -952,7 +953,132 @@ __global__ void __launch_bounds__(128) k_kda_wy_inter_tc(
   }
 }
 
+// ---- Fused 34-layer KDA Speculative Commit & Rollback Replay Kernels ----
+__global__ void __launch_bounds__(256) k_kda_copy_spec_all(
+    const float* __restrict__ S_end, const float* __restrict__ conv_end,
+    float* __restrict__ S_all, float* __restrict__ conv_all,
+    size_t s_layer_stride, size_t c_layer_stride, int slot) {
+  const int L = blockIdx.y;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr int kSElems = kHeads * kDim * kDim;       // 262144
+  constexpr int kCElems = 3 * kHist * kRankCh;        // 18432
+  const int stride = gridDim.x * blockDim.x;
+  const float* srcS = S_end + (size_t)L * kSElems;
+  float* dstS = S_all + (size_t)L * s_layer_stride + (size_t)slot * kSElems;
+  for (int i = tid; i < kSElems; i += stride) dstS[i] = srcS[i];
+  const float* srcC = conv_end + (size_t)L * kCElems;
+  float* dstC = conv_all + (size_t)L * c_layer_stride + (size_t)slot * kCElems;
+  for (int i = tid; i < kCElems; i += stride) dstC[i] = srcC[i];
+}
+
+__global__ void __launch_bounds__(256) k_kda_replay_conv_all(
+    const float* __restrict__ qp_all, const float* __restrict__ kp_all, const float* __restrict__ vp_all,
+    float* __restrict__ conv_all, size_t c_layer_stride, int slot, int max_M, int accept_n) {
+  const int L = blockIdx.y;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= 3 * kRankCh) return;
+  const int stream = idx / kRankCh, ch = idx % kRankCh;
+  const float* src_base = (stream == 0 ? qp_all : stream == 1 ? kp_all : vp_all) + (size_t)L * max_M * kRankCh;
+  float* sb = conv_all + (size_t)L * c_layer_stride + ((size_t)slot * 3 + stream) * kHist * kRankCh;
+  float h0 = sb[0 * kRankCh + ch], h1 = sb[1 * kRankCh + ch], h2 = sb[2 * kRankCh + ch];
+  for (int m = 0; m < accept_n; ++m) {
+    const float x = src_base[(size_t)m * kRankCh + ch];
+    h0 = h1; h1 = h2; h2 = x;
+  }
+  sb[0 * kRankCh + ch] = h0; sb[1 * kRankCh + ch] = h1; sb[2 * kRankCh + ch] = h2;
+}
+
+__global__ void __launch_bounds__(256) k_kda_replay_S_all(
+    const float* __restrict__ kc_all, const float* __restrict__ vc_all,
+    const float* __restrict__ g_all, const float* __restrict__ b_all,
+    float* __restrict__ S_all, size_t s_layer_stride, int slot, int max_M, int accept_n) {
+  constexpr int VB = 32, KP = 8, KW = kDim / KP;
+  const int h = blockIdx.x, v0 = blockIdx.y * VB, L = blockIdx.z;
+  const int tid = threadIdx.x, kp = tid / VB, vi = tid % VB, k0 = kp * KW;
+
+  __shared__ float sk[kDim], sg[kDim];
+  __shared__ float red_k[KP][VB + 1], sv_delta[VB], knorm_sh[4];
+
+  float* Sp = S_all + (size_t)L * s_layer_stride + ((size_t)slot * kHeads + h) * kDim * kDim;
+  float Sreg[KW];
+#pragma unroll
+  for (int i = 0; i < KW; ++i) Sreg[i] = Sp[(size_t)(k0 + i) * kDim + (v0 + vi)];
+
+  const float* kc = kc_all + (size_t)L * max_M * kRankCh;
+  const float* vc = vc_all + (size_t)L * max_M * kRankCh;
+  const float* g_log = g_all + (size_t)L * max_M * kRankCh;
+  const float* b_out = b_all + (size_t)L * max_M * kHeads;
+
+  for (int m = 0; m < accept_n; ++m) {
+    if (tid < kDim) {
+      const size_t off = (size_t)m * kRankCh + h * kDim + tid;
+      const float kv = kc[off];
+      sk[tid] = kv;
+      sg[tid] = __expf(g_log[off]);
+      float ks = kv * kv;
+      for (int o = 16; o > 0; o >>= 1) ks += __shfl_xor_sync(0xffffffffu, ks, o);
+      if ((tid & 31) == 0) knorm_sh[tid >> 5] = ks;
+    }
+    __syncthreads();
+    if (tid < kDim) sk[tid] *= rsqrtf(knorm_sh[0] + knorm_sh[1] + knorm_sh[2] + knorm_sh[3] + kL2Eps);
+    __syncthreads();
+
+    float sk_part = 0.f;
+#pragma unroll
+    for (int i = 0; i < KW; ++i) {
+      Sreg[i] *= sg[k0 + i];
+      sk_part = fmaf(Sreg[i], sk[k0 + i], sk_part);
+    }
+    red_k[kp][vi] = sk_part;
+    __syncthreads();
+    if (kp == 0) {
+      float sk_sum = 0.f;
+#pragma unroll
+      for (int p = 0; p < KP; ++p) sk_sum += red_k[p][vi];
+      sv_delta[vi] = (vc[(size_t)m * kRankCh + h * kDim + (v0 + vi)] - sk_sum) * sigm(b_out[(size_t)m * kHeads + h]);
+    }
+    __syncthreads();
+    const float dv = sv_delta[vi];
+#pragma unroll
+    for (int i = 0; i < KW; ++i) Sreg[i] = fmaf(sk[k0 + i], dv, Sreg[i]);
+    __syncthreads();
+  }
+#pragma unroll
+  for (int i = 0; i < KW; ++i) Sp[(size_t)(k0 + i) * kDim + (v0 + vi)] = Sreg[i];
+}
+
 }  // namespace
+
+void alloc_spec_buf(SpecBuf& sb, int n_layers, int max_M) {
+  sb.n_layers = n_layers; sb.max_M = max_M;
+  auto mal = [](float*& p, size_t n) { CUDA_CHECK(cudaMalloc(&p, n * sizeof(float))); };
+  mal(sb.S_end,    (size_t)n_layers * kHeads * kDim * kDim);
+  mal(sb.conv_end, (size_t)n_layers * 3 * kHist * kRankCh);
+  mal(sb.qp,       (size_t)n_layers * max_M * kRankCh);
+  mal(sb.kp,       (size_t)n_layers * max_M * kRankCh);
+  mal(sb.vp,       (size_t)n_layers * max_M * kRankCh);
+  mal(sb.kc,       (size_t)n_layers * max_M * kRankCh);
+  mal(sb.vc,       (size_t)n_layers * max_M * kRankCh);
+  mal(sb.g_log,    (size_t)n_layers * max_M * kRankCh);
+  mal(sb.b_out,    (size_t)n_layers * max_M * kHeads);
+}
+void free_spec_buf(SpecBuf& sb) {
+  float* ps[] = {sb.S_end, sb.conv_end, sb.qp, sb.kp, sb.vp, sb.kc, sb.vc, sb.g_log, sb.b_out};
+  for (float* p : ps) if (p) cudaFree(p);
+  sb = SpecBuf{};
+}
+void commit_spec(State& st, int slot, const SpecBuf& sb, int accept_n, int M, cudaStream_t stream) {
+  if (accept_n <= 0) return;
+  if (accept_n >= M) {
+    k_kda_copy_spec_all<<<dim3(16, st.n_layers), 256, 0, stream>>>(
+        sb.S_end, sb.conv_end, st.S, st.conv, st.s_layer_stride(), st.c_layer_stride(), slot);
+  } else {
+    k_kda_replay_conv_all<<<dim3((3 * kRankCh + 255) / 256, st.n_layers), 256, 0, stream>>>(
+        sb.qp, sb.kp, sb.vp, st.conv, st.c_layer_stride(), slot, sb.max_M, accept_n);
+    k_kda_replay_S_all<<<dim3(kHeads, 4, st.n_layers), 256, 0, stream>>>(
+        sb.kc, sb.vc, sb.g_log, sb.b_out, st.S, st.s_layer_stride(), slot, sb.max_M, accept_n);
+  }
+}
 
 void alloc_state(State& st, int n_layers, int slots) {
   st.n_layers = n_layers; st.slots = slots;
@@ -1054,7 +1180,7 @@ void quant_pack_fp8_b128(const uint16_t* src, int N, int K, uint8_t* dst_q, floa
 
 void decode(const LayerW& w, State& st, int layer, Scratch& sc,
             const __nv_bfloat16* x, const int* row_slot, int M,
-            float* y_partial, cudaStream_t stream) {
+            float* y_partial, cudaStream_t stream, SpecBuf* spec) {
   GemvSeg in_segs[6] = {
       {w.q.w, w.q.s, sc.q_proj, kRankCh, kRankCh, 0, w.q.fmt},
       {w.k.w, w.k.s, sc.k_proj, kRankCh, kRankCh, 0, w.k.fmt},
@@ -1067,16 +1193,31 @@ void decode(const LayerW& w, State& st, int layer, Scratch& sc,
 
   float* conv_l = st.conv + (size_t)layer * st.c_layer_stride();
   float* S_l = st.S + (size_t)layer * st.s_layer_stride();
+  float* conv_end_l = spec ? (spec->conv_end + (size_t)layer * 3 * kHist * kRankCh) : nullptr;
+  float* S_end_l    = spec ? (spec->S_end    + (size_t)layer * kHeads * kDim * kDim) : nullptr;
 
   k_kda_conv_decode<<<(3 * kRankCh + 255) / 256, 256, 0, stream>>>(
       sc.q_proj, sc.k_proj, sc.v_proj, w.conv_q, w.conv_k, w.conv_v,
-      conv_l, row_slot, M, sc.q_conv, sc.k_conv, sc.v_conv);
+      conv_l, row_slot, M, sc.q_conv, sc.k_conv, sc.v_conv, conv_end_l);
 
   k_kda_gz<<<dim3(kRankCh / 256, M), 256, 0, stream>>>(
       sc.fa_out, sc.ga_out, w.fb, w.gb, w.A_log, w.dt_bias, M, sc.g_log, sc.z_gate);
 
+  if (spec) {
+    const size_t off_ch = (size_t)layer * spec->max_M * kRankCh;
+    const size_t off_h  = (size_t)layer * spec->max_M * kHeads;
+    const size_t b_ch = (size_t)M * kRankCh * sizeof(float);
+    CUDA_CHECK(cudaMemcpyAsync(spec->qp    + off_ch, sc.q_proj, b_ch, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spec->kp    + off_ch, sc.k_proj, b_ch, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spec->vp    + off_ch, sc.v_proj, b_ch, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spec->kc    + off_ch, sc.k_conv, b_ch, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spec->vc    + off_ch, sc.v_conv, b_ch, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spec->g_log + off_ch, sc.g_log,  b_ch, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spec->b_out + off_h,  sc.b_out,  (size_t)M * kHeads * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  }
+
   k_kda_step_decode<<<dim3(kHeads, 4), 256, 0, stream>>>(
-      sc.q_conv, sc.k_conv, sc.v_conv, sc.g_log, sc.b_out, S_l, row_slot, M, sc.o_raw);
+      sc.q_conv, sc.k_conv, sc.v_conv, sc.g_log, sc.b_out, S_l, row_slot, M, sc.o_raw, S_end_l);
 
   k_kda_out<<<dim3(kHeads, M), 128, 0, stream>>>(sc.o_raw, sc.z_gate, w.o_norm, M, sc.o_normed);
 

@@ -81,6 +81,20 @@ void sample_distributed(const comm::DevChannel& ch, const float* logits_local, i
                         const Sampling& sp, LocalPick* d_local, LocalPick* d_gathered,
                         int32_t* d_out_toks, cudaStream_t st);
 
+struct StepProfile {
+  float mhc_compute = 0.f;
+  float mhc_ar = 0.f;
+  float kda = 0.f;
+  float dsa = 0.f;
+  float attn_ar = 0.f;
+  float dense_mlp = 0.f;
+  float moe_route = 0.f;
+  float moe_shared = 0.f;
+  float moe_routed = 0.f;
+  float mlp_ar = 0.f;
+  float lm_head = 0.f;
+};
+
 class Model {
  public:
   void init(const std::string& glw_path, const comm::DevChannel& ch, const Options& opt = Options{});
@@ -94,10 +108,23 @@ class Model {
             const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
             int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
 
+  // Speculative verify step (single slot, M <= kMaxRows): KDA state is NOT mutated until commit_verify().
+  void step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                   const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
+                   int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
+  void commit_verify(int slot, int accept_n, int M, cudaStream_t st);
+
+  // Run one profiled step (non-graphed, synchronizes events) and fill per-component ms.
+  StepProfile profile_step(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                           const Sampling& sp, int32_t* d_out_toks, cudaStream_t st, int max_ctx_hint = 0,
+                           bool is_prefill = false);
+
   // Prefill T tokens of one slot starting at pos0; samples the token after the last prompt token!
+  // If d_tail_taps != nullptr, captures 5-layer taps for the last `min(T, max_tail_taps)` prompt tokens
+  // into d_tail_taps [n_captured, 5, 4096] BF16 and sets *out_tail_start_pos = pos0 + T - n_captured.
   void prefill(const int32_t* h_tokens, int T, int pos0, int slot,
                const Sampling& sp, int32_t* h_next_tok, cudaStream_t st,
-               __nv_bfloat16* d_last_taps = nullptr);
+               __nv_bfloat16* d_tail_taps = nullptr, int max_tail_taps = 0, int* out_tail_n = nullptr);
 
   int rank() const { return ch_.rank; }
   const glw::RankWeights& weights() const { return rw_; }
@@ -106,8 +133,9 @@ class Model {
 
  private:
   void run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefill, int pf_slot,
-                  int max_ctx_hint, __nv_bfloat16* d_taps, cudaStream_t st);
+                  int max_ctx_hint, __nv_bfloat16* d_taps, cudaStream_t st, kda::SpecBuf* spec = nullptr);
   void allreduce_f32_any(float* buf, size_t n, cudaStream_t st);
+  void allreduce_and_post(float* part_f32, int M, cudaStream_t st);
 
   glw::RankWeights rw_;
   comm::DevChannel ch_{};
@@ -121,11 +149,13 @@ class Model {
   mhc::State mhc_st_;
   kda::State kda_st_;
   kda::Scratch kda_sc_;
+  kda::SpecBuf kda_spec_;
   dsa::KvPool dsa_pool_;
   dsa::Scratch dsa_sc_;
 
   // Step & prefill scratch buffers
   __nv_bfloat16 *d_sub_in_ = nullptr, *d_final_in_ = nullptr, *d_dense_h_ = nullptr, *d_sh_h_ = nullptr;
+  __nv_bfloat16 *d_part_bf16_ = nullptr, *d_pf_taps_ = nullptr;
   float *d_part_ = nullptr, *d_ys_ = nullptr, *d_gate_logits_ = nullptr;
   float *d_sh_g_ = nullptr, *d_sh_u_ = nullptr, *d_logits_ = nullptr;
   int *d_route_idx_ = nullptr;

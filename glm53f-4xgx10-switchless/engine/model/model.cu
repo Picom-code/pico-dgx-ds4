@@ -24,20 +24,6 @@ kda::Mat bind_mat(const glw::RankWeights& rw, const std::string& name) {
   return m;
 }
 
-// Pad/unpad mHC 25-float partial <-> 28-float 16B-aligned buffer for ring all-reduce
-__global__ void __launch_bounds__(256) k_pad25_to_28(const float* __restrict__ in25, int M, float* __restrict__ out28) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= M * kPartialPad) return;
-  const int m = i / kPartialPad, c = i % kPartialPad;
-  out28[i] = (c < 25) ? in25[(size_t)m * 25 + c] : 0.f;
-}
-__global__ void __launch_bounds__(256) k_unpad28_to_25(const float* __restrict__ in28, int M, float* __restrict__ out25) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= M * 25) return;
-  const int m = i / 25, c = i % 25;
-  out25[i] = in28[(size_t)m * kPartialPad + c];
-}
-
 // DFlash2 tap layer index mapping: {5, 14, 24, 33, 42} -> 0..4, else -1
 inline int dflash_tap_idx(int L) {
   switch (L) {
@@ -141,6 +127,7 @@ void Model::init(const std::string& glw_path, const comm::DevChannel& ch, const 
   mhc::alloc_state(mhc_st_, maxR);
   kda::alloc_state(kda_st_, kda::kLayers, opt.max_slots);
   kda::alloc_scratch(kda_sc_, maxR);
+  kda::alloc_spec_buf(kda_spec_, kda::kLayers, kMaxRows);
   dsa::alloc_pool(dsa_pool_, dsa::kLayers, opt.kv_pages, opt.max_slots, opt.max_pages_per_slot);
   dsa::alloc_scratch(dsa_sc_, maxR);
 
@@ -153,10 +140,12 @@ void Model::init(const std::string& glw_path, const comm::DevChannel& ch, const 
   }
   CUDA_CHECK(cudaMemcpy(dsa_pool_.page_table, pt.data(), pt.size() * sizeof(int), cudaMemcpyHostToDevice));
 
-  CUDA_CHECK(cudaMalloc(&d_sub_in_,  (size_t)maxR * kH * sizeof(__nv_bfloat16)));
-  CUDA_CHECK(cudaMalloc(&d_final_in_, (size_t)maxR * kH * sizeof(__nv_bfloat16)));
-  CUDA_CHECK(cudaMalloc(&d_dense_h_, (size_t)maxR * 3072 * sizeof(__nv_bfloat16)));
-  CUDA_CHECK(cudaMalloc(&d_sh_h_,    (size_t)maxR * gx::kI * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_sub_in_,    (size_t)maxR * kH * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_final_in_,  (size_t)maxR * kH * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_dense_h_,   (size_t)maxR * 3072 * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_sh_h_,      (size_t)maxR * gx::kI * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_part_bf16_, (size_t)maxR * kH * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_pf_taps_,   (size_t)maxR * 5 * kH * sizeof(__nv_bfloat16)));
   CUDA_CHECK(cudaMalloc(&d_part_,    (size_t)maxR * kH * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_ys_,      (size_t)maxR * kH * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_gate_logits_, (size_t)maxR * gx::kE * sizeof(float)));
@@ -181,9 +170,11 @@ void Model::destroy() {
   mhc::free_state(mhc_st_);
   kda::free_state(kda_st_);
   kda::free_scratch(kda_sc_);
+  kda::free_spec_buf(kda_spec_);
   dsa::free_pool(dsa_pool_);
   dsa::free_scratch(dsa_sc_);
-  void* ps[] = {d_sub_in_, d_final_in_, d_dense_h_, d_sh_h_, d_part_, d_ys_, d_gate_logits_,
+  void* ps[] = {d_sub_in_, d_final_in_, d_dense_h_, d_sh_h_, d_part_bf16_, d_pf_taps_,
+                d_part_, d_ys_, d_gate_logits_,
                 d_sh_g_, d_sh_u_, d_logits_, d_route_idx_, d_route_w_, d_moe_dec_ws_, d_moe_pf_ws_,
                 d_pick_loc_, d_pick_all_, d_tok_buf_, d_pos_buf_, d_slot_buf_, d_out_buf_};
   for (void* p : ps) if (p) cudaFree(p);
@@ -199,21 +190,34 @@ void Model::reset_slot(int slot, cudaStream_t st) {
 }
 
 void Model::allreduce_f32_any(float* buf, size_t n, cudaStream_t st) {
-  if (n * sizeof(float) <= ch_.cap) comm::allreduce_f32(ch_, buf, buf, n, st);
-  else comm::allreduce_bulk_f32(ch_, buf, buf, n, st);
+  // Use pipelined bulk RS+AG (0.875x wire) above 64 KiB; low-latency 1-shot ring AR below 64 KiB.
+  if (n * sizeof(float) <= (64ull << 10) && n * sizeof(float) <= ch_.cap) {
+    comm::allreduce_f32(ch_, buf, buf, n, st);
+  } else {
+    comm::allreduce_bulk_f32(ch_, buf, buf, n, st);
+  }
+}
+
+void Model::allreduce_and_post(float* part_f32, int M, cudaStream_t st) {
+  const size_t n = (size_t)M * kH;
+  if (M >= 64) {
+    // Exact FP32 reduce-scatter + BF16 all-gather (saves ~45% ring bandwidth on prefill!)
+    comm::allreduce_bulk_f32_bf16(ch_, part_f32, d_part_bf16_, n, st);
+    mhc::post_update_bf16(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_bf16_, M, st);
+  } else {
+    allreduce_f32_any(part_f32, n, st);
+    mhc::post_update(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, part_f32, M, st);
+  }
 }
 
 void Model::run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefill, int pf_slot,
-                       int max_ctx_hint, __nv_bfloat16* d_taps, cudaStream_t st) {
+                       int max_ctx_hint, __nv_bfloat16* d_taps, cudaStream_t st, kda::SpecBuf* spec) {
   const int c0 = ch_.rank * kH;
   const int c1 = c0 + kH;
 
   auto run_mhc_pre = [&](const mhc::SublayerW& w) {
     mhc::pre_partial(mhc_st_.streams, M, w.fn, c0, c1, mhc_st_.partial, st);
-    // Pad 25 -> 28 floats into d_part_ (16-byte aligned), all-reduce, unpad -> mhc_st_.partial
-    k_pad25_to_28<<<(M * kPartialPad + 255) / 256, 256, 0, st>>>(mhc_st_.partial, M, d_part_);
-    allreduce_f32_any(d_part_, (size_t)M * kPartialPad, st);
-    k_unpad28_to_25<<<(M * 25 + 255) / 256, 256, 0, st>>>(d_part_, M, mhc_st_.partial);
+    allreduce_f32_any(mhc_st_.partial, (size_t)M * mhc::kPartialStride, st);
     mhc::pre_finish_norm(mhc_st_.partial, mhc_st_.streams, w, M, mhc_st_.pre, mhc_st_.post, mhc_st_.comb, d_sub_in_, st);
   };
 
@@ -224,64 +228,162 @@ void Model::run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefi
     run_mhc_pre(lb.hc_attn);
     if (!lb.is_dsa) {
       if (is_prefill) kda::prefill(lb.kda, kda_st_, lb.sub_idx, pf_slot, kda_sc_, d_sub_in_, M, d_part_, st);
-      else kda::decode(lb.kda, kda_st_, lb.sub_idx, kda_sc_, d_sub_in_, d_slot, M, d_part_, st);
+      else kda::decode(lb.kda, kda_st_, lb.sub_idx, kda_sc_, d_sub_in_, d_slot, M, d_part_, st, spec);
     } else {
       dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint);
     }
-    allreduce_f32_any(d_part_, (size_t)M * kH, st);
-    mhc::post_update(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_, M, st);
+    allreduce_and_post(d_part_, M, st);
 
     // 2. MLP sublayer (Dense NVFP4 or 288E NVFP4 MoE + Shared)
     run_mhc_pre(lb.hc_ffn);
     if (lb.is_dense) {
       dense_nvfp4_mlp(lb.dense, d_sub_in_, M, d_dense_h_, d_part_, st);
     } else {
-      // Router logits + top-8 selection
       kda::linear_mat(lb.moe.gate_w, d_sub_in_, M, d_gate_logits_, gx::kE, st);
       gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
-      // Shared expert
       kda::LinearBatchItem sh_in[2] = {{lb.moe.sh_g, d_sh_g_, gx::kI}, {lb.moe.sh_u, d_sh_u_, gx::kI}};
       kda::linear_batch(d_sub_in_, M, kH, sh_in, 2, st);
       swiglu_clamp_bf16(d_sh_g_, d_sh_u_, M * gx::kI, d_sh_h_, st);
       kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
-      // Routed NVFP4 experts
       if (M <= gx::kMaxRows) {
         gx::DecodeCfg dcfg;
-        dcfg.up = 0; dcfg.down = 3; dcfg.pdl = false;  // best Phase 0 variants: nt1 wk8 p1 / down nt2 p2
+        dcfg.up = 0; dcfg.down = 3; dcfg.pdl = false;
         gx::moe_decode(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_dec_ws_, d_part_, nullptr, st, dcfg);
       } else {
         gx::PrefillCfg pcfg;
         pcfg.shared = false; pcfg.up = 0; pcfg.down = 1;
         gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
       }
-      // Sum routed + shared partial in F32 before the single all-reduce
       add_f32_inplace(d_part_, d_ys_, M * kH, st);
     }
-    allreduce_f32_any(d_part_, (size_t)M * kH, st);
-    mhc::post_update(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_, M, st);
+    allreduce_and_post(d_part_, M, st);
 
-    // Optional DFlash2 4-stream mean tap at layers {5, 14, 24, 33, 42}
+    // Optional DFlash2 4-stream mean tap at layers {5, 14, 24, 33, 42} -> [M, 5, 4096]
     if (d_taps) {
       const int ti = dflash_tap_idx(L);
-      if (ti >= 0) mhc::capture_mean_bf16(mhc_st_.streams, M, d_taps + (size_t)ti * M * kH, st);
+      if (ti >= 0) mhc::capture_mean_bf16(mhc_st_.streams, M, d_taps, st, 5, ti);
     }
   }
+}
+
+StepProfile Model::profile_step(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                                const Sampling& sp, int32_t* d_out_toks, cudaStream_t st, int max_ctx_hint,
+                                bool is_prefill) {
+  StepProfile pf;
+  cudaEvent_t e0, e1;
+  CUDA_CHECK(cudaEventCreate(&e0));
+  CUDA_CHECK(cudaEventCreate(&e1));
+  auto timed = [&](float& bucket, auto fn) {
+    CUDA_CHECK(cudaEventRecord(e0, st));
+    fn();
+    CUDA_CHECK(cudaEventRecord(e1, st));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    float ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+    bucket += ms;
+  };
+  const int c0 = ch_.rank * kH, c1 = c0 + kH;
+  timed(pf.mhc_compute, [&]() { mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st); });
+  for (int L = 0; L < kLayers; ++L) {
+    const auto& lb = layers_[L];
+    timed(pf.mhc_compute, [&]() { mhc::pre_partial(mhc_st_.streams, M, lb.hc_attn.fn, c0, c1, mhc_st_.partial, st); });
+    timed(pf.mhc_ar,      [&]() { allreduce_f32_any(mhc_st_.partial, (size_t)M * mhc::kPartialStride, st); });
+    timed(pf.mhc_compute, [&]() { mhc::pre_finish_norm(mhc_st_.partial, mhc_st_.streams, lb.hc_attn, M, mhc_st_.pre, mhc_st_.post, mhc_st_.comb, d_sub_in_, st); });
+    if (!lb.is_dsa) {
+      if (is_prefill) timed(pf.kda, [&]() { kda::prefill(lb.kda, kda_st_, lb.sub_idx, 0, kda_sc_, d_sub_in_, M, d_part_, st); });
+      else timed(pf.kda, [&]() { kda::decode(lb.kda, kda_st_, lb.sub_idx, kda_sc_, d_sub_in_, d_slot, M, d_part_, st); });
+    } else {
+      timed(pf.dsa, [&]() { dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint); });
+    }
+    if (M >= 64) {
+      timed(pf.attn_ar, [&]() { comm::allreduce_bulk_f32_bf16(ch_, d_part_, d_part_bf16_, (size_t)M * kH, st); });
+      timed(pf.mhc_compute, [&]() { mhc::post_update_bf16(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_bf16_, M, st); });
+    } else {
+      timed(pf.attn_ar,     [&]() { allreduce_f32_any(d_part_, (size_t)M * kH, st); });
+      timed(pf.mhc_compute, [&]() { mhc::post_update(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_, M, st); });
+    }
+
+    timed(pf.mhc_compute, [&]() { mhc::pre_partial(mhc_st_.streams, M, lb.hc_ffn.fn, c0, c1, mhc_st_.partial, st); });
+    timed(pf.mhc_ar,      [&]() { allreduce_f32_any(mhc_st_.partial, (size_t)M * mhc::kPartialStride, st); });
+    timed(pf.mhc_compute, [&]() { mhc::pre_finish_norm(mhc_st_.partial, mhc_st_.streams, lb.hc_ffn, M, mhc_st_.pre, mhc_st_.post, mhc_st_.comb, d_sub_in_, st); });
+    if (lb.is_dense) {
+      timed(pf.dense_mlp, [&]() { dense_nvfp4_mlp(lb.dense, d_sub_in_, M, d_dense_h_, d_part_, st); });
+    } else {
+      timed(pf.moe_route, [&]() {
+        kda::linear_mat(lb.moe.gate_w, d_sub_in_, M, d_gate_logits_, gx::kE, st);
+        gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
+      });
+      timed(pf.moe_shared, [&]() {
+        kda::LinearBatchItem sh_in[2] = {{lb.moe.sh_g, d_sh_g_, gx::kI}, {lb.moe.sh_u, d_sh_u_, gx::kI}};
+        kda::linear_batch(d_sub_in_, M, kH, sh_in, 2, st);
+        swiglu_clamp_bf16(d_sh_g_, d_sh_u_, M * gx::kI, d_sh_h_, st);
+        kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
+      });
+      timed(pf.moe_routed, [&]() {
+        if (M <= gx::kMaxRows) {
+          gx::DecodeCfg dcfg;
+          dcfg.up = 0; dcfg.down = 3; dcfg.pdl = false;
+          gx::moe_decode(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_dec_ws_, d_part_, nullptr, st, dcfg);
+        } else {
+          gx::PrefillCfg pcfg;
+          pcfg.shared = false; pcfg.up = 0; pcfg.down = 1;
+          gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
+        }
+        add_f32_inplace(d_part_, d_ys_, M * kH, st);
+      });
+    }
+    if (M >= 64) {
+      timed(pf.mlp_ar, [&]() { comm::allreduce_bulk_f32_bf16(ch_, d_part_, d_part_bf16_, (size_t)M * kH, st); });
+      timed(pf.mhc_compute, [&]() { mhc::post_update_bf16(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_bf16_, M, st); });
+    } else {
+      timed(pf.mlp_ar,      [&]() { allreduce_f32_any(d_part_, (size_t)M * kH, st); });
+      timed(pf.mhc_compute, [&]() { mhc::post_update(mhc_st_.streams, mhc_st_.post, mhc_st_.comb, d_part_, M, st); });
+    }
+  }
+  if (!is_prefill) {
+    timed(pf.lm_head, [&]() {
+      mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
+      kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+      sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_toks, st);
+    });
+  }
+  CUDA_CHECK(cudaEventDestroy(e0));
+  CUDA_CHECK(cudaEventDestroy(e1));
+  return pf;
 }
 
 void Model::step(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
                  const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
                  int max_ctx_hint, __nv_bfloat16* d_taps) {
   mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
-  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st);
+  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, nullptr);
   mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
   kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
   sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_toks, st);
 }
 
+void Model::step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                        const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
+                        int max_ctx_hint, __nv_bfloat16* d_taps) {
+  mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
+  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, &kda_spec_);
+  mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
+  kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+  sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_toks, st);
+}
+
+void Model::commit_verify(int slot, int accept_n, int M, cudaStream_t st) {
+  kda::commit_spec(kda_st_, slot, kda_spec_, accept_n, M, st);
+}
+
 void Model::prefill(const int32_t* h_tokens, int T, int pos0, int slot,
                     const Sampling& sp, int32_t* h_next_tok, cudaStream_t st,
-                    __nv_bfloat16* d_last_taps) {
+                    __nv_bfloat16* d_tail_taps, int max_tail_taps, int* out_tail_n) {
   const int chunk = opt_.max_prefill_chunk;
+  const int tail_n = (d_tail_taps && max_tail_taps > 0) ? std::min(T, max_tail_taps) : 0;
+  const int tail_start = T - tail_n;
+  if (out_tail_n) *out_tail_n = tail_n;
+
   std::vector<int> h_pos(chunk), h_sl(chunk, slot);
   for (int off = 0; off < T; off += chunk) {
     const int n = std::min(chunk, T - off);
@@ -292,10 +394,21 @@ void Model::prefill(const int32_t* h_tokens, int T, int pos0, int slot,
 
     mhc::embed_broadcast(embed_tokens_, d_tok_buf_, n, mhc_st_.streams, st);
     const bool is_last = (off + n >= T);
-    run_layers(n, d_pos_buf_, d_slot_buf_, true, slot, pos0 + off + n, is_last ? d_last_taps : nullptr, st);
+    const bool need_taps = (tail_n > 0) && (off + n > tail_start);
+    run_layers(n, d_pos_buf_, d_slot_buf_, true, slot, pos0 + off + n, need_taps ? d_pf_taps_ : nullptr, st, nullptr);
+
+    if (need_taps) {
+      const int c0 = std::max(0, tail_start - off);
+      const int cnt = n - c0;
+      const int dst_row = (off + c0) - tail_start;
+      CUDA_CHECK(cudaMemcpyAsync(
+          d_tail_taps + (size_t)dst_row * 5 * kH,
+          d_pf_taps_ + (size_t)c0 * 5 * kH,
+          (size_t)cnt * 5 * kH * sizeof(__nv_bfloat16),
+          cudaMemcpyDeviceToDevice, st));
+    }
 
     if (is_last) {
-      // Only collapse and sample the very last prompt row!
       mhc::final_collapse_norm(mhc_st_.streams + (size_t)(n - 1) * mhc::kFlat, final_norm_, 1, d_final_in_, st);
       kda::linear_mat(lm_head_, d_final_in_, 1, d_logits_, kVocabPart, st);
       sample_distributed(ch_, d_logits_, 1, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_buf_, st);

@@ -31,23 +31,20 @@ inline constexpr int kPage = 64;                  // tokens per KV page (16 pool
 inline constexpr int kPagePools = kPage / kKPool; // 16
 inline constexpr int kRawRing = 64;               // raw indexer key+gate ring per session
 inline constexpr int kPoolTile = 16384;           // 64K tokens per tiled indexer scoring pass
+inline constexpr int kMaxSplits = 8;              // Split-K FlashDecoding max splits (for M <= 16)
 
 inline constexpr bool is_dsa_layer(int l) { return l >= 0 && l < 45 && (l % 4 == 3); }
 inline constexpr int dsa_slot(int l) { return l / 4; }
 
 struct LayerW {
-  kda::Mat q_a;           // [1536, 4096] (or [384, 4096] when TP-split + all-gather)
-  kda::Mat kv_a;          // [512, 4096]  (or [128, 4096] when TP-split + all-gather)
+  kda::Mat q_a;           // [1536, 4096]
+  kda::Mat kv_a;          // [512, 4096]
   kda::Mat q_b;           // [4096, 1536] (this rank: 16 heads x 256)
   kda::Mat o_proj;        // [4096, 4096] (this rank: 4096 x 16*256 -> partial sum)
   const __nv_bfloat16* q_a_norm = nullptr;   // [1536]
   const __nv_bfloat16* kv_a_norm = nullptr;  // [512]
-  // Absorbed kv_b_proj for this rank 16 heads (row-major BF16):
-  //   w_uk: [16, 256, 512]  (head h, d_nope, latent)
-  //   w_uv: [16, 256, 512]  (head h, d_v, latent)
-  const __nv_bfloat16* w_uk = nullptr;
-  const __nv_bfloat16* w_uv = nullptr;
-  // Indexer (replicated):
+  const __nv_bfloat16* w_uk = nullptr;       // [16, 256, 512]
+  const __nv_bfloat16* w_uv = nullptr;       // [16, 256, 512]
   kda::Mat idx_wq_b;      // [4096, 1536] (32 heads x 128)
   kda::Mat idx_wk;        // [128, 4096]
   kda::Mat idx_gate;      // [128, 4096]
@@ -81,6 +78,12 @@ struct Scratch {
   int *topk_pools = nullptr;                            // [max_rows, kTopPools]
   float *topk_scores = nullptr;                         // [max_rows, kTopPools]
   int *topk_pos = nullptr;                              // [max_rows, kTopK + kKPool]
+  float *split_acc = nullptr;                           // [16, kHeads, kMaxSplits, kKvLora] F32
+  float *split_ml = nullptr;                            // [16, kHeads, kMaxSplits, 2] F32 (m, l)
+  __nv_bfloat16 *qb_bf16 = nullptr;                     // [max_rows, 16*256] BF16 for cuBLAS absorb_q
+  __nv_bfloat16 *iq_bf16 = nullptr;                     // [max_rows, 32*128] BF16 for cuBLAS indexer
+  __nv_bfloat16 *idx_k_bf16 = nullptr;                  // [kPoolTile, 128] BF16 gathered pooled keys
+  float *idx_dot = nullptr;                             // [64 * 32 * 4096] F32 indexer GEMM tile (32 MiB)
   __nv_bfloat16 *ctx_lat = nullptr;                     // [max_rows, 16*512]
   __nv_bfloat16 *attn_v = nullptr;                      // [max_rows, 16*256]
   int max_rows = 0;

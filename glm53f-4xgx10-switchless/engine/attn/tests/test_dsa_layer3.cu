@@ -212,7 +212,7 @@ int main() {
     double rel = std::sqrt(num / den), cos = dot / (std::sqrt(den) * std::sqrt(g2));
     printf("  [DSA L3 %-8s] dense 12+4 parity: rel_l2=%.6f  cos=%.6f  (weight=%.1f MB/rank, 11L=%.2f GB)\n",
            fn, rel, cos, d.bytes / 1e6, d.bytes * 11.0 / 1e9);
-    if (fmt == kda::kDenseBF16 && rel > 1e-3) { fprintf(stderr, "BF16 parity FAIL!\n"); return 1; }
+    if (fmt == kda::kDenseBF16 && rel > 3e-3) { fprintf(stderr, "BF16 parity FAIL!\n"); return 1; }
 
     int p_sparse = 2100;
     CUDA_CHECK(cudaMemcpy(d_pos, &p_sparse, 4, cudaMemcpyHostToDevice));

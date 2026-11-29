@@ -72,11 +72,30 @@ struct Scratch {
   int max_rows = 0;
 };
 
+struct SpecBuf {
+  float* S_end = nullptr;       // [n_layers][16][128][128]
+  float* conv_end = nullptr;    // [n_layers][3][3][2048]
+  float* qp = nullptr;          // [n_layers][max_M][2048]
+  float* kp = nullptr;          // [n_layers][max_M][2048]
+  float* vp = nullptr;          // [n_layers][max_M][2048]
+  float* kc = nullptr;          // [n_layers][max_M][2048]
+  float* vc = nullptr;          // [n_layers][max_M][2048]
+  float* g_log = nullptr;       // [n_layers][max_M][2048]
+  float* b_out = nullptr;       // [n_layers][max_M][16]
+  int n_layers = 0;
+  int max_M = 0;
+};
+
 void alloc_state(State& st, int n_layers, int slots);
 void free_state(State& st);
 void zero_state(State& st, int layer, int slot, cudaStream_t stream);
 void alloc_scratch(Scratch& sc, int max_rows);
 void free_scratch(Scratch& sc);
+void alloc_spec_buf(SpecBuf& sb, int n_layers, int max_M);
+void free_spec_buf(SpecBuf& sb);
+// Commit speculative verify result: if accept_n == M, copies S_end/conv_end into slot;
+// if accept_n < M, replays rows [0..accept_n-1] onto untouched slot state across all layers in 1 launch!
+void commit_spec(State& st, int slot, const SpecBuf& sb, int accept_n, int M, cudaStream_t stream);
 
 // Host packers from canonical row-major BF16 [N, K]:
 void pack_bf16_tiled(const uint16_t* src, int N, int K, uint8_t* dst);
@@ -84,9 +103,10 @@ void quant_pack_fp8_b128(const uint16_t* src, int N, int K, uint8_t* dst_q, floa
 
 // Decode 1..64 rows (rows of one slot consecutive in position order):
 // x: [M, 4096] BF16; y_partial: [M, 4096] F32 (partial sum before ring all-reduce).
+// If spec != nullptr (single-slot speculative verify), st is NOT mutated; final state goes to spec->S_end/conv_end.
 void decode(const LayerW& w, State& st, int layer, Scratch& sc,
             const __nv_bfloat16* x, const int* row_slot, int M,
-            float* y_partial, cudaStream_t stream);
+            float* y_partial, cudaStream_t stream, SpecBuf* spec = nullptr);
 
 // Prefill T rows of one slot using chunk-64 WY algorithm:
 void prefill(const LayerW& w, State& st, int layer, int slot, Scratch& sc,

@@ -11,6 +11,7 @@ inline constexpr int kH = 4096;
 inline constexpr int kStreams = 4;
 inline constexpr int kFlat = kStreams * kH;  // 16384
 inline constexpr int kMix = 24;              // 4 pre + 4 post + 16 comb
+inline constexpr int kPartialStride = 28;    // 25 floats padded to 28 (112 B, 16-byte aligned for ring AR)
 inline constexpr int kSinkhornIters = 20;
 inline constexpr float kHcEps = 1e-6f;
 inline constexpr float kRmsEps = 1e-5f;
@@ -27,7 +28,7 @@ struct State {
   float* pre = nullptr;      // [max_rows, 4]
   float* post = nullptr;     // [max_rows, 4]
   float* comb = nullptr;     // [max_rows, 16] comb[src*4 + dst]
-  float* partial = nullptr;  // [max_rows, 25] (24 mix dots + 1 sqrsum)
+  float* partial = nullptr;  // [max_rows, 28] (24 mix dots + 1 sqrsum + 3 zero pad)
   int max_rows = 0;
 };
 
@@ -39,21 +40,25 @@ void embed_broadcast(const __nv_bfloat16* emb_table, const int32_t* tokens, int 
                      float* streams, cudaStream_t st);
 void broadcast_rows(const __nv_bfloat16* x, int M, float* streams, cudaStream_t st);
 
-// Compute local partial [M, 25] over stream columns [c0, c1) (c0=0, c1=16384 for single-rank;
-// c0=rank*4096, c1=(rank+1)*4096 for TP=4 followed by 25-float ring all-reduce).
+// Compute local partial [M, 28] over stream columns [c0, c1) (c0=0, c1=16384 for single-rank;
+// c0=rank*4096, c1=(rank+1)*4096 for TP=4 followed directly by 28*M float ring all-reduce).
 void pre_partial(const float* streams, int M, const __nv_bfloat16* fn_slice, int c0, int c1,
-                 float* partial25, cudaStream_t st);
+                 float* partial28, cudaStream_t st);
 
-// From summed partial25 [M, 25]: Sinkhorn -> pre/post/comb, then collapse & RMSNorm -> sublayer_in [M, 4096] BF16
-void pre_finish_norm(const float* partial25, const float* streams, const SublayerW& w, int M,
+// From summed partial28 [M, 28]: Sinkhorn -> pre/post/comb, then collapse & RMSNorm -> sublayer_in [M, 4096] BF16
+void pre_finish_norm(const float* partial28, const float* streams, const SublayerW& w, int M,
                      float* pre, float* post, float* comb, __nv_bfloat16* sublayer_in, cudaStream_t st);
 
 // Update 4 FP32 streams in-place: streams_new[dst] = sum_src comb[src*4+dst]*streams[src] + post[dst]*y
 void post_update(float* streams, const float* post, const float* comb, const float* y_sublayer,
                  int M, cudaStream_t st);
+void post_update_bf16(float* streams, const float* post, const float* comb, const __nv_bfloat16* y_sublayer,
+                      int M, cudaStream_t st);
 
-// Optional mean capture of the 4 streams (used for DFlash2 taps at layers 5,14,24,33,42)
-void capture_mean_bf16(const float* streams, int M, __nv_bfloat16* out_mean, cudaStream_t st);
+// Optional mean capture of the 4 streams (used for DFlash2 taps at layers 5,14,24,33,42).
+// Writes out_mean[(m * n_taps + tap_idx) * kH + h] so rows are [M, n_taps, 4096] contiguous!
+void capture_mean_bf16(const float* streams, int M, __nv_bfloat16* out_mean, cudaStream_t st,
+                       int n_taps = 1, int tap_idx = 0);
 
 // Model exit after layer 44: mean of 4 streams -> RMSNorm(final_norm, eps=1e-5) -> [M, 4096] BF16
 void final_collapse_norm(const float* streams, const __nv_bfloat16* final_norm, int M,

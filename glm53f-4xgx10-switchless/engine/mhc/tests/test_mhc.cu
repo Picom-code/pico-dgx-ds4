@@ -103,15 +103,15 @@ int main() {
   CUDA_CHECK(cudaMalloc(&d_norm, kH * 2)); CUDA_CHECK(cudaMemcpy(d_norm, norm.data(), kH * 2, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMalloc(&d_y, h_y.size() * 4)); CUDA_CHECK(cudaMemcpy(d_y, h_y.data(), h_y.size() * 4, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMalloc(&d_in, (size_t)M * kH * 2));
-  std::vector<float> psum((size_t)M * 25, 0.f);
+  std::vector<float> psum((size_t)M * kPartialStride, 0.f);
   for (int r = 0; r < 4; ++r) {
     std::vector<uint16_t> sl(24 * 4096);
     for (int o = 0; o < 24; ++o) std::memcpy(&sl[o * 4096], &fn[(size_t)o * kFlat + r * 4096], 4096 * 2);
     CUDA_CHECK(cudaMalloc(&d_fn_slice[r], sl.size() * 2));
     CUDA_CHECK(cudaMemcpy(d_fn_slice[r], sl.data(), sl.size() * 2, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc(&d_p[r], (size_t)M * 25 * 4));
+    CUDA_CHECK(cudaMalloc(&d_p[r], (size_t)M * kPartialStride * 4));
     pre_partial(st.streams, M, d_fn_slice[r], r * 4096, (r + 1) * 4096, d_p[r], 0);
-    std::vector<float> pr((size_t)M * 25);
+    std::vector<float> pr((size_t)M * kPartialStride);
     CUDA_CHECK(cudaMemcpy(pr.data(), d_p[r], pr.size() * 4, cudaMemcpyDeviceToHost));
     for (size_t i = 0; i < pr.size(); ++i) psum[i] += pr[i];
   }

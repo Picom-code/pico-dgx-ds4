@@ -5,4 +5,4 @@ set_target_properties(glm_model PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
 add_executable(run_prompt tests/run_prompt.cu)
 target_include_directories(run_prompt PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_link_libraries(run_prompt glm_model)
+target_link_libraries(run_prompt glm_model glm_dflash2)
