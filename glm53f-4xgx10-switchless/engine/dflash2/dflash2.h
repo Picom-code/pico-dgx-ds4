@@ -65,6 +65,7 @@ struct TopKEntry {
 
 struct SampleCfg {
   float temperature = 0.f;  // 0 = greedy
+  float top_p = 1.f;
   uint64_t seed = 0;
   uint64_t step_salt = 0;
 };
@@ -89,8 +90,14 @@ class Drafter {
                int32_t* d_out_drafts, cudaStream_t st);
 
   // Device-pointer overload (CUDA-graph friendly): reads anchor token from `d_anchor_tok` [1] and pos from `d_pos_anchor` [1].
+  // Optional `d_out_probs` [7] receives the per-step top-16 softmax confidence of each chosen draft token.
   void propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, int slot, const SampleCfg& sc,
-                   int32_t* d_out_drafts, cudaStream_t st);
+                   int32_t* d_out_drafts, cudaStream_t st, float* d_out_probs = nullptr);
+
+  // Realized top-16 candidate IDs [7, 16] and normalized proposal probabilities q [7, 16] from last propose_dev()
+  // (used for exact lossless speculative rejection sampling when temperature > 0).
+  const int32_t* cand_ids() const { return d_cand_ids_; }
+  const float* cand_qprobs() const { return d_cand_qprobs_; }
 
   // Fill verify inputs [anchor, drafts[0..nd-1]] & positions [pos..pos+nd] & slot on GPU without host sync!
   static void prep_verify_inputs(int32_t anchor, const int32_t* d_drafts, int pos, int slot, int nd,
@@ -104,6 +111,7 @@ class Drafter {
     cudaGraphExec_t exec = nullptr;
   };
   void allreduce_f32_any(float* buf, size_t n, cudaStream_t st);
+  void allreduce_bf16_from_f32(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
   std::vector<ProposeGraph> prop_graphs_;
 
   glw::RankWeights rw_;
@@ -141,6 +149,7 @@ class Drafter {
   __nv_bfloat16 *d_q_b_ = nullptr, *d_k_b_ = nullptr, *d_v_b_ = nullptr;
   __nv_bfloat16 *d_attn_o_ = nullptr;    // [8, 1024]
   float *d_part_ = nullptr;              // [8, 4096]
+  __nv_bfloat16 *d_part_bf16_ = nullptr; // [8, 4096]
   float *d_mlp_g_ = nullptr, *d_mlp_u_ = nullptr;  // [8, 3072]
   __nv_bfloat16 *d_mlp_h_ = nullptr;     // [8, 3072]
   float *d_logits_ = nullptr;            // [7, kVocabPart]
@@ -148,7 +157,10 @@ class Drafter {
   TopKEntry *d_top_all_ = nullptr;       // [4, 7, kSelTopK]
   int32_t *d_cand_ids_ = nullptr;        // [7, kSelTopK]
   float *d_cand_logits_ = nullptr;       // [7, kSelTopK]
+  float *d_cand_qprobs_ = nullptr;       // [7, kSelTopK] realized proposal distribution q
   float *d_sel_h_ = nullptr;             // [7, kSelRank]
+  float *d_swa_acc_ = nullptr;           // [4, 8, 8, 128] Split-K=4 SWA partials
+  float *d_swa_ml_ = nullptr;            // [4, 8, 8, 2]
 };
 
 }  // namespace dflash2

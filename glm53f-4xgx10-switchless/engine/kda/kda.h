@@ -23,16 +23,19 @@ inline constexpr float kL2Eps = 1e-6f;
 inline constexpr float kRmsEps = 1e-5f;
 inline constexpr float kQScale = 0.08838834764831845f;  // 1 / sqrt(128)
 
-enum DenseFmt : uint32_t { kDenseBF16 = 0, kDenseFP8 = 1 };
+enum DenseFmt : uint32_t { kDenseBF16 = 0, kDenseFP8 = 1, kDenseNVFP4 = 2, kDenseFP8Row = 3 };
 
 // Row-major tiled matrix:
-//   BF16: [N/8][K/64][32 lanes][2 halves][16 B] (exact 8x64 lane-tiled for m16n8k16)
-//   FP8 : [N/8][K/64][32 lanes][16 B] E4M3 + scales F32 [N/128][K/128]
+//   BF16    : [N/8][K/64][32 lanes][2 halves][16 B] (exact 8x64 lane-tiled for m16n8k16)
+//   FP8     : [N/8][K/64][32 lanes][16 B] E4M3 + scales F32 [N/128][K/128]
+//   NVFP4   : [N/8][K/64](256 B E2M1 nibbles + 32 B E4M3 block-16 scales = 288 B) + tensor scale2
+//   FP8Row  : [N/8][K/64][32 lanes][16 B] E4M3 + per-row scales F32 [N]
 struct Mat {
   const uint8_t* w = nullptr;
-  const float* s = nullptr;  // nullptr for BF16; [N/128][K/128] for FP8
+  const float* s = nullptr;  // nullptr for BF16/NVFP4; [N/128][K/128] for FP8; [N] for FP8Row
   int N = 0, K = 0;
   DenseFmt fmt = kDenseBF16;
+  float scale2 = 1.0f;       // per-tensor scale2 for NVFP4
 };
 
 struct LayerW {
@@ -100,6 +103,8 @@ void commit_spec(State& st, int slot, const SpecBuf& sb, int accept_n, int M, cu
 // Host packers from canonical row-major BF16 [N, K]:
 void pack_bf16_tiled(const uint16_t* src, int N, int K, uint8_t* dst);
 void quant_pack_fp8_b128(const uint16_t* src, int N, int K, uint8_t* dst_q, float* dst_s);
+void quant_pack_fp8_row(const uint16_t* src, int N, int K, uint8_t* dst_q, float* dst_s);
+void quant_pack_nvfp4_b16(const uint16_t* src, int N, int K, uint8_t* dst_q, float* out_scale2);
 
 // Decode 1..64 rows (rows of one slot consecutive in position order):
 // x: [M, 4096] BF16; y_partial: [M, 4096] F32 (partial sum before ring all-reduce).

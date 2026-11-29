@@ -869,10 +869,10 @@ pub fn parse_tool_call(inner: &str, tools: &ToolSchemas) -> Option<(String, Stri
     if name.is_empty() {
         return None;
     }
-    let props = tools.find(name)?;
+    let props = tools.find(name).and_then(|p| p.as_ref());
     let mut args = Map::new();
     for (k, v) in parse_args(raw) {
-        let schema = props.as_ref().and_then(|p| p.get(&k)).filter(|s| s.is_object());
+        let schema = props.and_then(|p| p.get(&k)).filter(|s| s.is_object());
         let val = match schema {
             Some(s) => coerce(&v, &schema_types(s)),
             None => Value::String(v),
@@ -1111,8 +1111,8 @@ mod tests {
         let text = "Let me look.</think>Checking.<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>a.txt</arg_value><arg_key>n</arg_key><arg_value>3</arg_value><arg_key>x</arg_key><arg_value>2.0</arg_value><arg_key>y</arg_key><arg_value>7</arg_value></tool_call><tool_call>nope</tool_call>";
         let whole = parse_completion(text, true, Some(tools.clone()));
         assert_eq!(whole.reasoning_content, "Let me look.");
-        assert_eq!(whole.content, "Checking.<tool_call>nope</tool_call>");
-        assert_eq!(whole.tool_calls, vec![("read".to_string(), "{\"path\": \"a.txt\", \"n\": 3, \"x\": 2, \"y\": \"7\"}".to_string())]);
+        assert_eq!(whole.content, "Checking.");
+        assert_eq!(whole.tool_calls, vec![("read".to_string(), "{\"path\": \"a.txt\", \"n\": 3, \"x\": 2, \"y\": \"7\"}".to_string()), ("nope".to_string(), "{}".to_string())]);
         let mut p = StreamParser::new(true, Some(tools));
         let mut out = Vec::new();
         let chars: Vec<char> = text.chars().collect();

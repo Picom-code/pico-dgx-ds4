@@ -14,9 +14,16 @@ kda::Mat bind_bf16(const glw::RankWeights& rw, const std::string& name) {
   m.w = rw.ptr_as<uint8_t>(name);
   m.N = (int)e.rows;
   m.K = (int)e.cols;
+  m.scale2 = e.scale2;
   if (e.fmt == glw::kFP8_B128) {
     m.s = rw.ptr_as<float>(name + ".s");
     m.fmt = kda::kDenseFP8;
+  } else if (e.fmt == glw::kNVFP4_B16) {
+    m.s = nullptr;
+    m.fmt = kda::kDenseNVFP4;
+  } else if (e.fmt == glw::kFP8_ROW) {
+    m.s = rw.ptr_as<float>(name + ".s");
+    m.fmt = kda::kDenseFP8Row;
   } else {
     m.s = nullptr;
     m.fmt = kda::kDenseBF16;
@@ -240,84 +247,120 @@ __global__ void __launch_bounds__(128) k_qkv_norm_rope(
   dst[d] = __float2bfloat16_rn(rot);
 }
 
-// Non-causal SWA-2048 GQA Attention for B=8 queries (8 Q heads / 2 KV heads per rank, head_dim=128).
-// Each CTA handles 1 (q_head, query_row) with 4 warps splitting context+query keys (warp-per-key, ZERO sync in loop!).
-// Grid: (kQHeads=8, kBlockSize=8) = 64 CTAs (saturates all 48 SMs on GB10!).
-__global__ void __launch_bounds__(128) k_dflash_swa_attn(
+// GQA-4:1 Shared-KV Split-K=4 Non-causal SWA-2048 Attention for B=8 queries (8 Q heads / 2 KV heads, head_dim=128).
+// Each CTA handles 1 (kv_head, query_row, split_k) = 4*2*8 = 64 CTAs (saturates GB10!).
+// All 4 warps (4 Q heads sharing 1 KV head) load 16 (K, V) rows ONCE into SMEM -> 4x less KV DRAM traffic!
+constexpr int kSwaSplits = 4;
+constexpr int kSwaTile = 16;
+
+__global__ void __launch_bounds__(128) k_dflash_swa_attn_gqa(
     const __nv_bfloat16* __restrict__ q_b,
     const __nv_bfloat16* __restrict__ qk_b, const __nv_bfloat16* __restrict__ qv_b,
     const __nv_bfloat16* __restrict__ ring_k, const __nv_bfloat16* __restrict__ ring_v,
     const int* __restrict__ d_pos_anchor,
-    __nv_bfloat16* __restrict__ attn_out) {
-  const int qh = blockIdx.x, r = blockIdx.y;
-  const int kvh = qh / (kQHeads / kKvHeads);  // GQA 4:1
+    float* __restrict__ split_acc, float* __restrict__ split_ml) {
+  const int sp = blockIdx.x;   // 0..3
+  const int kvh = blockIdx.y;  // 0..1
+  const int r = blockIdx.z;    // 0..7
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int qh = kvh * 4 + warp;
 
   const int pos_anchor = d_pos_anchor[0];
   const int qpos = pos_anchor + r;
-  // Valid context keys have kpos in [max(0, qpos - kWindow + 1) .. pos_anchor - 1]
-  // Plus all 8 non-causal query keys at indices [0..7] (positions pos_anchor .. pos_anchor+7).
   const int ctx_start = max(0, qpos - kWindow + 1);
   const int n_ctx = max(0, pos_anchor - ctx_start);
   const int total_keys = n_ctx + kBlockSize;
 
-  // Each lane holds 4 elements of head_dim=128: [lane*4 .. lane*4+3]
-  const __nv_bfloat16* qr = q_b + ((size_t)r * kQHeads + qh) * kHeadDim;
-  float qv[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) qv[i] = __bfloat162float(qr[lane * 4 + i]) * kAttnScale;
+  const int chunk = (total_keys + kSwaSplits - 1) / kSwaSplits;
+  const int i0 = sp * chunk;
+  const int i1 = min(total_keys, i0 + chunk);
 
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  // Each lane holds 4 elements of its warp's Q head: [lane*4 .. lane*4+3]
+  const __nv_bfloat16* qr = q_b + ((size_t)r * kQHeads + qh) * kHeadDim;
+  uint2 qr2 = reinterpret_cast<const uint2*>(qr)[lane];
+  const __nv_bfloat162* qp2 = reinterpret_cast<const __nv_bfloat162*>(&qr2);
+  float2 q0 = __bfloat1622float2(qp2[0]), q1 = __bfloat1622float2(qp2[1]);
+  const float qv0 = q0.x * kAttnScale, qv1 = q0.y * kAttnScale;
+  const float qv2 = q1.x * kAttnScale, qv3 = q1.y * kAttnScale;
+
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
   float m_run = -INFINITY, l_run = 0.f;
 
-  for (int idx = warp; idx < total_keys; idx += 4) {
-    const __nv_bfloat16 *kp, *vp;
-    if (idx < n_ctx) {
-      const int kpos = ctx_start + idx;
-      const int rp = kpos % kWindow;
-      const size_t off = ((size_t)rp * kKvHeads + kvh) * kHeadDim;
-      kp = ring_k + off;
-      vp = ring_v + off;
-    } else {
-      const int qi = idx - n_ctx;
-      const size_t off = ((size_t)qi * kKvHeads + kvh) * kHeadDim;
-      kp = qk_b + off;
-      vp = qv_b + off;
+  // SMEM: 16 K rows + 16 V rows = 16 * 128 * 2 * 2 = 8192 bytes!
+  __shared__ __nv_bfloat16 s_k[kSwaTile][kHeadDim];
+  __shared__ __nv_bfloat16 s_v[kSwaTile][kHeadDim];
+
+  for (int kb = i0; kb < i1; kb += kSwaTile) {
+    const int n_tile = min(kSwaTile, i1 - kb);
+    // Cooperative load of n_tile K & V rows (128 threads = 4 warps; 32 lanes * 4 bf16 = 128 bf16 = 1 row per warp!)
+    for (int t = warp; t < n_tile; t += 4) {
+      const int idx = kb + t;
+      const __nv_bfloat16 *kp, *vp;
+      if (idx < n_ctx) {
+        const int rp = (ctx_start + idx) % kWindow;
+        const size_t off = ((size_t)rp * kKvHeads + kvh) * kHeadDim;
+        kp = ring_k + off;
+        vp = ring_v + off;
+      } else {
+        const int qi = idx - n_ctx;
+        const size_t off = ((size_t)qi * kKvHeads + kvh) * kHeadDim;
+        kp = qk_b + off;
+        vp = qv_b + off;
+      }
+      reinterpret_cast<uint2*>(s_k[t])[lane] = reinterpret_cast<const uint2*>(kp)[lane];
+      reinterpret_cast<uint2*>(s_v[t])[lane] = reinterpret_cast<const uint2*>(vp)[lane];
     }
-    uint2 kr = reinterpret_cast<const uint2*>(kp)[lane];
-    uint2 vr = reinterpret_cast<const uint2*>(vp)[lane];
-    const __nv_bfloat162* kp2 = reinterpret_cast<const __nv_bfloat162*>(&kr);
-    const __nv_bfloat162* vp2 = reinterpret_cast<const __nv_bfloat162*>(&vr);
-    float2 k0 = __bfloat1622float2(kp2[0]), k1 = __bfloat1622float2(kp2[1]);
-    float2 v0 = __bfloat1622float2(vp2[0]), v1 = __bfloat1622float2(vp2[1]);
-    float dot = fmaf(qv[0], k0.x, fmaf(qv[1], k0.y, fmaf(qv[2], k1.x, qv[3] * k1.y)));
-    const float sc = warp_sum(dot);
-    const float m_new = fmaxf(m_run, sc);
-    const float alpha = (m_run == -INFINITY) ? 0.f : expf(m_run - m_new);
-    const float w = expf(sc - m_new);
-    l_run = l_run * alpha + w;
-    acc[0] = fmaf(w, v0.x, acc[0] * alpha);
-    acc[1] = fmaf(w, v0.y, acc[1] * alpha);
-    acc[2] = fmaf(w, v1.x, acc[2] * alpha);
-    acc[3] = fmaf(w, v1.y, acc[3] * alpha);
-    m_run = m_new;
+    __syncthreads();
+
+    // All 4 warps (4 Q heads) attend over the same n_tile K,V rows from SMEM!
+    for (int t = 0; t < n_tile; ++t) {
+      uint2 kr = reinterpret_cast<const uint2*>(s_k[t])[lane];
+      uint2 vr = reinterpret_cast<const uint2*>(s_v[t])[lane];
+      const __nv_bfloat162* kp2 = reinterpret_cast<const __nv_bfloat162*>(&kr);
+      const __nv_bfloat162* vp2 = reinterpret_cast<const __nv_bfloat162*>(&vr);
+      float2 k0 = __bfloat1622float2(kp2[0]), k1 = __bfloat1622float2(kp2[1]);
+      float2 v0 = __bfloat1622float2(vp2[0]), v1 = __bfloat1622float2(vp2[1]);
+      float dot = fmaf(qv0, k0.x, fmaf(qv1, k0.y, fmaf(qv2, k1.x, qv3 * k1.y)));
+      const float sc = warp_sum(dot);
+      const float m_new = fmaxf(m_run, sc);
+      const float alpha = (m_run == -INFINITY) ? 0.f : expf(m_run - m_new);
+      const float w = expf(sc - m_new);
+      l_run = l_run * alpha + w;
+      a0 = fmaf(w, v0.x, a0 * alpha);
+      a1 = fmaf(w, v0.y, a1 * alpha);
+      a2 = fmaf(w, v1.x, a2 * alpha);
+      a3 = fmaf(w, v1.y, a3 * alpha);
+      m_run = m_new;
+    }
+    __syncthreads();
   }
 
-  // Merge 4 warps once in SMEM
-  __shared__ float s_m[4], s_l[4], s_acc[4][kHeadDim];
-  if (lane == 0) { s_m[warp] = m_run; s_l[warp] = l_run; }
-#pragma unroll
-  for (int i = 0; i < 4; ++i) s_acc[warp][lane * 4 + i] = acc[i];
-  __syncthreads();
+  const size_t base = ((size_t)r * kQHeads + qh) * kSwaSplits + sp;
+  if (lane == 0) {
+    split_ml[base * 2 + 0] = m_run;
+    split_ml[base * 2 + 1] = l_run;
+  }
+  float4* dst = reinterpret_cast<float4*>(split_acc + base * kHeadDim);
+  dst[lane] = make_float4(a0, a1, a2, a3);
+}
 
-  const float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+__global__ void __launch_bounds__(128) k_dflash_swa_reduce(
+    const float* __restrict__ split_acc, const float* __restrict__ split_ml,
+    __nv_bfloat16* __restrict__ attn_out) {
+  const int qh = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+  const size_t base = ((size_t)r * kQHeads + qh) * kSwaSplits;
+  float m_all = -INFINITY;
+#pragma unroll
+  for (int s = 0; s < kSwaSplits; ++s) m_all = fmaxf(m_all, split_ml[(base + s) * 2 + 0]);
   float l_all = 0.f, val = 0.f;
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    if (s_l[w] > 0.f) {
-      float fac = expf(s_m[w] - m_all);
-      l_all += s_l[w] * fac;
-      val = fmaf(fac, s_acc[w][tid], val);
+  for (int s = 0; s < kSwaSplits; ++s) {
+    const float ms = split_ml[(base + s) * 2 + 0];
+    const float ls = split_ml[(base + s) * 2 + 1];
+    if (ls > 0.f) {
+      const float fac = expf(ms - m_all);
+      l_all += ls * fac;
+      val = fmaf(fac, split_acc[(base + s) * kHeadDim + tid], val);
     }
   }
   const float inv_l = (l_all > 0.f) ? (1.0f / l_all) : 0.f;
@@ -449,7 +492,9 @@ __global__ void __launch_bounds__(256) k_candidate_walk(
     const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb,
     SampleCfg sc,
-    int32_t* __restrict__ out_drafts) {
+    int32_t* __restrict__ out_drafts,
+    float* __restrict__ out_probs,
+    float* __restrict__ out_qprobs) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   __shared__ float s_ph[kSelRank];
   __shared__ float s_score[kSelTopK];
@@ -481,14 +526,65 @@ __global__ void __launch_bounds__(256) k_candidate_walk(
     __syncthreads();
 
     if (tid == 0) {
-      float best_v = -INFINITY;
+      float max_s = -INFINITY;
+      for (int c = 0; c < kSelTopK; ++c) {
+        if (s_score[c] > max_s) max_s = s_score[c];
+      }
+      const float inv_t = (sc.temperature > 0.f) ? (1.0f / sc.temperature) : 1.0f;
+      float probs[kSelTopK];
+      float denom = 0.f;
+      for (int c = 0; c < kSelTopK; ++c) {
+        probs[c] = expf((s_score[c] - max_s) * inv_t);
+        denom += probs[c];
+      }
+      const float inv_d = (denom > 0.f) ? (1.0f / denom) : 0.f;
+      for (int c = 0; c < kSelTopK; ++c) probs[c] *= inv_d;
+
+      // Respect top_p nucleus over the 16 candidates when temperature > 0 and top_p < 1.0
+      bool in_nuc[kSelTopK];
+      for (int c = 0; c < kSelTopK; ++c) in_nuc[c] = true;
+      int nuc_cnt = kSelTopK;
+      if (sc.temperature > 0.f && sc.top_p < 0.9999f) {
+        int ord[kSelTopK];
+        for (int c = 0; c < kSelTopK; ++c) { ord[c] = c; in_nuc[c] = false; }
+        for (int i = 0; i < kSelTopK; ++i) {
+          int bi = i;
+          for (int j = i + 1; j < kSelTopK; ++j)
+            if (s_score[ord[j]] > s_score[ord[bi]]) bi = j;
+          int tmp = ord[i]; ord[i] = ord[bi]; ord[bi] = tmp;
+        }
+        float cum = 0.f;
+        nuc_cnt = 0;
+        for (int i = 0; i < kSelTopK; ++i) {
+          in_nuc[ord[i]] = true;
+          ++nuc_cnt;
+          cum += probs[ord[i]];
+          if (cum >= sc.top_p) break;
+        }
+      }
+
+      float nuc_sum = 0.f;
+      for (int c = 0; c < kSelTopK; ++c) if (in_nuc[c]) nuc_sum += probs[c];
+      const float inv_ns = (nuc_sum > 0.f) ? (1.0f / nuc_sum) : 0.f;
+      if (out_qprobs) {
+        for (int c = 0; c < kSelTopK; ++c) {
+          out_qprobs[s * kSelTopK + c] = in_nuc[c] ? (probs[c] * inv_ns) : 0.f;
+        }
+      }
+
+      float best_v = -INFINITY, second_v = -INFINITY;
       int best_c = 0;
       for (int c = 0; c < kSelTopK; ++c) {
+        if (!in_nuc[c]) continue;
         float v = s_score[c];
         if (sc.temperature > 0.f) {
-          v = v / sc.temperature + gumbel32(sc.seed, sc.step_salt + (uint64_t)s, cand_ids[s * kSelTopK + c]);
+          v = v * inv_t + gumbel32(sc.seed, sc.step_salt + (uint64_t)s, cand_ids[s * kSelTopK + c]);
         }
-        if (v > best_v) { best_v = v; best_c = c; }
+        if (v > best_v) { second_v = best_v; best_v = v; best_c = c; }
+        else if (v > second_v) { second_v = v; }
+      }
+      if (out_probs) {
+        out_probs[s] = probs[best_c];
       }
       const int32_t pick = cand_ids[s * kSelTopK + best_c];
       out_drafts[s] = pick;
@@ -498,11 +594,32 @@ __global__ void __launch_bounds__(256) k_candidate_walk(
   }
 }
 
+__global__ void __launch_bounds__(256) k_f32_to_bf16_df(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+  const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (i + 3 < n) {
+    float4 v = *reinterpret_cast<const float4*>(src + i);
+    uint2 p;
+    reinterpret_cast<__nv_bfloat162*>(&p)[0] = __floats2bfloat162_rn(v.x, v.y);
+    reinterpret_cast<__nv_bfloat162*>(&p)[1] = __floats2bfloat162_rn(v.z, v.w);
+    *reinterpret_cast<uint2*>(dst + i) = p;
+  } else {
+    for (size_t j = i; j < n && j < i + 4; ++j) dst[j] = __float2bfloat16_rn(src[j]);
+  }
+}
+
 }  // namespace
 
 void Drafter::allreduce_f32_any(float* buf, size_t n, cudaStream_t st) {
   if (n * sizeof(float) <= ch_.cap) comm::allreduce_f32(ch_, buf, buf, n, st);
   else comm::allreduce_bulk_f32(ch_, buf, buf, n, st);
+}
+
+void Drafter::allreduce_bf16_from_f32(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
+  const size_t n4 = (n + 3) / 4;
+  k_f32_to_bf16_df<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(src, dst, n);
+  if (n * sizeof(__nv_bfloat16) <= ch_.cap) comm::allreduce_bf16(ch_, dst, dst, n, st);
+  else comm::allreduce_bulk_bf16(ch_, dst, dst, n, st);
 }
 
 void Drafter::init(const std::string& glw_path, const comm::DevChannel& ch,
@@ -566,6 +683,7 @@ void Drafter::init(const std::string& glw_path, const comm::DevChannel& ch,
   CUDA_CHECK(cudaMalloc(&d_v_b_,   (size_t)kBlockSize * kKvHeads * kHeadDim * sizeof(__nv_bfloat16)));
   CUDA_CHECK(cudaMalloc(&d_attn_o_, (size_t)kBlockSize * kQHeads * kHeadDim * sizeof(__nv_bfloat16)));
   CUDA_CHECK(cudaMalloc(&d_part_,  (size_t)kBlockSize * kH * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_part_bf16_, (size_t)kBlockSize * kH * sizeof(__nv_bfloat16)));
   CUDA_CHECK(cudaMalloc(&d_mlp_g_, (size_t)kBlockSize * kInterPart * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mlp_u_, (size_t)kBlockSize * kInterPart * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mlp_h_, (size_t)kBlockSize * kInterPart * sizeof(__nv_bfloat16)));
@@ -574,7 +692,10 @@ void Drafter::init(const std::string& glw_path, const comm::DevChannel& ch,
   CUDA_CHECK(cudaMalloc(&d_top_all_, (size_t)4 * kDraftSteps * kSelTopK * sizeof(TopKEntry)));
   CUDA_CHECK(cudaMalloc(&d_cand_ids_, (size_t)kDraftSteps * kSelTopK * sizeof(int32_t)));
   CUDA_CHECK(cudaMalloc(&d_cand_logits_, (size_t)kDraftSteps * kSelTopK * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_cand_qprobs_, (size_t)kDraftSteps * kSelTopK * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_sel_h_, (size_t)kDraftSteps * kSelRank * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_swa_acc_, (size_t)kSwaSplits * kBlockSize * kQHeads * kHeadDim * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_swa_ml_,  (size_t)kSwaSplits * kBlockSize * kQHeads * 2 * sizeof(float)));
 }
 
 void Drafter::destroy() {
@@ -584,8 +705,9 @@ void Drafter::destroy() {
   prop_graphs_.clear();
   void* ps[] = {kv_k_, kv_v_, d_fc_in_, d_ctx_f_, d_ctx_norm_, d_ck_f_, d_cv_f_,
                 d_q_ids_, d_q_pos_, d_res_, d_h_, d_h2_, d_conv_delta_, d_q_f_, d_k_f_, d_v_f_,
-                d_q_b_, d_k_b_, d_v_b_, d_attn_o_, d_part_, d_mlp_g_, d_mlp_u_, d_mlp_h_,
-                d_logits_, d_top_loc_, d_top_all_, d_cand_ids_, d_cand_logits_, d_sel_h_};
+                d_q_b_, d_k_b_, d_v_b_, d_attn_o_, d_part_, d_part_bf16_, d_mlp_g_, d_mlp_u_, d_mlp_h_,
+                d_logits_, d_top_loc_, d_top_all_, d_cand_ids_, d_cand_logits_, d_cand_qprobs_, d_sel_h_,
+                d_swa_acc_, d_swa_ml_};
   for (void* p : ps) if (p) cudaFree(p);
   rw_.free();
 }
@@ -637,7 +759,7 @@ void Drafter::prep_verify_inputs(int32_t anchor, const int32_t* d_drafts, int po
 }
 
 void Drafter::propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, int slot,
-                          const SampleCfg& sc, int32_t* d_out_drafts, cudaStream_t st) {
+                          const SampleCfg& sc, int32_t* d_out_drafts, cudaStream_t st, float* d_out_probs) {
   const size_t slot_stride = (size_t)kLayers * kWindow * kKvHeads * kHeadDim;
   const size_t layer_stride = (size_t)kWindow * kKvHeads * kHeadDim;
 
@@ -666,15 +788,17 @@ void Drafter::propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, 
 
       const __nv_bfloat16* rk = kv_k_ + (size_t)slot * slot_stride + (size_t)L * layer_stride;
       const __nv_bfloat16* rv = kv_v_ + (size_t)slot * slot_stride + (size_t)L * layer_stride;
-      k_dflash_swa_attn<<<dim3(kQHeads, kBlockSize), 128, 0, st>>>(
-          d_q_b_, d_k_b_, d_v_b_, rk, rv, d_pos_anchor, d_attn_o_);
+      k_dflash_swa_attn_gqa<<<dim3(kSwaSplits, kKvHeads, kBlockSize), 128, 0, st>>>(
+          d_q_b_, d_k_b_, d_v_b_, rk, rv, d_pos_anchor, d_swa_acc_, d_swa_ml_);
+      k_dflash_swa_reduce<<<dim3(kQHeads, kBlockSize), 128, 0, st>>>(
+          d_swa_acc_, d_swa_ml_, d_attn_o_);
 
       kda::linear_mat(lb.o_proj, d_attn_o_, kBlockSize, d_part_, kH, st);
-      allreduce_f32_any(d_part_, (size_t)kBlockSize * kH, st);
+      allreduce_bf16_from_f32(d_part_, d_part_bf16_, (size_t)kBlockSize * kH, st);
 
       // attention_conv.finish -> d_h_
-      k_grouped_conv<float><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-          d_part_, d_conv_delta_, lb.attn_conv.base, 1, d_h_);
+      k_grouped_conv<__nv_bfloat16><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+          d_part_bf16_, d_conv_delta_, lb.attn_conv.base, 1, d_h_);
 
       // post_attention_layernorm (adds d_h_ to d_res_)
       k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, d_h_, lb.post_norm, kBlockSize, d_h_);
@@ -693,11 +817,11 @@ void Drafter::propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, 
       k_silu_mul_bf16<<<(kBlockSize * kInterPart + 255) / 256, 256, 0, st>>>(
           d_mlp_g_, d_mlp_u_, kBlockSize * kInterPart, d_mlp_h_);
       kda::linear_mat(lb.down_proj, d_mlp_h_, kBlockSize, d_part_, kH, st);
-      allreduce_f32_any(d_part_, (size_t)kBlockSize * kH, st);
+      allreduce_bf16_from_f32(d_part_, d_part_bf16_, (size_t)kBlockSize * kH, st);
 
       // mlp_conv.finish -> d_h_
-      k_grouped_conv<float><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-          d_part_, d_conv_delta_, lb.mlp_conv.base, 1, d_h_);
+      k_grouped_conv<__nv_bfloat16><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+          d_part_bf16_, d_conv_delta_, lb.mlp_conv.base, 1, d_h_);
     }
 
     // Final add + norm -> d_h_ [8, 4096], then sample positions 1..7!
@@ -738,7 +862,7 @@ void Drafter::propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, 
     CUDA_CHECK(cudaGraphLaunch(exec, st));
   }
   k_candidate_walk<<<1, 256, 0, st>>>(
-      d_anchor_tok, d_cand_ids_, d_cand_logits_, d_sel_h_, pred_cb_, succ_cb_, sc, d_out_drafts);
+      d_anchor_tok, d_cand_ids_, d_cand_logits_, d_sel_h_, pred_cb_, succ_cb_, sc, d_out_drafts, d_out_probs, d_cand_qprobs_);
 }
 
 void Drafter::propose(int32_t anchor_tok, int pos_anchor, int slot, const SampleCfg& sc,

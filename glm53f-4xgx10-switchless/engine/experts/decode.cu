@@ -17,6 +17,7 @@
 // the PDL wait) into ys. Both outputs f32 partial sums. Without one, ys is the caller's (the BF16 shared
 // expert's f32 output, made before this step) and k_down only forwards it into a posted collective's buffer.
 #include <cstdio>
+#include <cstdlib>
 
 
 #include "comm/ring_dev.cuh"
@@ -49,6 +50,8 @@ struct Params {
   int* ctr;          // k_up's task queue (null: static order); zero between launches
   bool post;         // k_down: yr, ys into ch's send buffer, posted (DecodeCfg::post)
   bool ysum;         // k_down: yr += ys in f32 after the routed experts, yr alone the output (DecodeCfg::ysum)
+  int oea_k0;        // GLM53F_OEA: keep top-k0 untouched (0 = off)
+  int oea_kp;        // GLM53F_OEA: search window top-kp (<= 16)
   comm::DevChannel ch;
 };
 
@@ -58,6 +61,7 @@ template <bool W>
 struct Union {
   int n;
   uint32_t mask[kEWords];
+  uint32_t cmask[kEWords];
   int pre[kEWords];
   int ri[kMaxRows * kTopK];    // fused routing: the rows' picks and weights
   float rw[kMaxRows * kTopK];
@@ -68,13 +72,33 @@ struct Union {
 template <bool W>
 __device__ void build_union(Union<W>& U, const Params& a) {
   const int tid = threadIdx.x, ne = a.M * kTopK;
-  if (tid < kEWords) U.mask[tid] = 0;
+  if (tid < kEWords) { U.mask[tid] = 0; U.cmask[tid] = 0; }
   if (W)
     for (int i = tid; i < kMaxUnion * kMaxRows; i += blockDim.x) (&U.w[0][0])[i] = 0.f;
   const bool fused = a.logits != nullptr;
-  if (fused)  // a warp a row, route()'s code
-    for (int row = tid >> 5; row < a.M; row += blockDim.x >> 5)
-      route_warp(a.logits + (size_t)row * kE, a.bias, tid & 31, U.ri + row * kTopK, U.rw + row * kTopK);
+  if (fused) {
+    if (a.oea_k0 > 0) {
+      // Batch-aware OEA routing (2-pass over up to 16 rows: at most 4 rows/warp when blockDim >= 128)
+      int oids[4][16];
+      float oscs[4][16];
+      const int nw = blockDim.x >> 5;
+      int slot = 0;
+      __syncthreads();
+      for (int row = tid >> 5; row < a.M; row += nw, ++slot) {
+        route_warp_oea_p1(a.logits + (size_t)row * kE, a.bias, tid & 31, a.oea_k0, a.oea_kp,
+                          oids[slot], oscs[slot], U.cmask);
+      }
+      __syncthreads();
+      slot = 0;
+      for (int row = tid >> 5; row < a.M; row += nw, ++slot) {
+        route_warp_oea_p2(tid & 31, a.oea_k0, a.oea_kp, oids[slot], oscs[slot], U.cmask,
+                          U.ri + row * kTopK, U.rw + row * kTopK);
+      }
+    } else {
+      for (int row = tid >> 5; row < a.M; row += blockDim.x >> 5)
+        route_warp(a.logits + (size_t)row * kE, a.bias, tid & 31, U.ri + row * kTopK, U.rw + row * kTopK);
+    }
+  }
   __syncthreads();
   for (int i = tid; i < ne; i += blockDim.x) {
     const int e = fused ? U.ri[i] : __ldcg(a.idx + i);
@@ -711,8 +735,22 @@ void moe_decode(const LayerW& L, const __nv_bfloat16* x, const int* idx, const f
                 float* ys, cudaStream_t st, const DecodeCfg& cfg) {
   if (M < 1 || M > kMaxRows) die("moe_decode: M=%d", M);
   if (!cfg.logits != !cfg.bias || (!cfg.logits && (!idx || !w))) die("moe_decode: idx and w, or logits and bias");
+  static int oea_init = 0, oea_k0 = 0, oea_kp = 0, oea_mr = 0;
+  if (!oea_init) {
+    oea_init = 1;
+    if (const char* e = std::getenv("GLM53F_OEA"); e && e[0]) {
+      int k0 = 0, kp = 0, mr = 0;
+      if (std::sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 16 && mr >= 2) {
+        oea_k0 = k0; oea_kp = kp; oea_mr = mr;
+        std::fprintf(stderr, "gx::moe_decode: GLM53F_OEA=%d,%d,%d enabled (keep top-%d, prefer batch core in top-%d, M>=%d)\n",
+                     k0, kp, mr, k0, kp, mr);
+      }
+    }
+  }
+  const bool use_oea = (cfg.logits != nullptr && oea_k0 > 0 && M >= oea_mr);
   Params p{x, L.sh.fused(), M, idx, w, cfg.logits, cfg.bias, L, reinterpret_cast<__nv_bfloat16*>(ws), yr, ys,
-           cfg.dyn ? reinterpret_cast<int*>(static_cast<uint8_t*>(ws) + kWsH) : nullptr, cfg.post != nullptr, cfg.ysum, {}};
+           cfg.dyn ? reinterpret_cast<int*>(static_cast<uint8_t*>(ws) + kWsH) : nullptr, cfg.post != nullptr, cfg.ysum,
+           use_oea ? oea_k0 : 0, use_oea ? oea_kp : 0, {}};
   if (cfg.ysum && (cfg.parts & 2) && !ys) die("moe_decode: ysum needs ys (the shared expert's output, or its scratch)");
   if (L.sh.fused() && L.sh.bf16()) die("moe_decode: an FP8 and a BF16 shared expert");
   if (L.sh.bf16() && (!L.sh.bd || (!cfg.post && (cfg.parts & 2) && !ys)))

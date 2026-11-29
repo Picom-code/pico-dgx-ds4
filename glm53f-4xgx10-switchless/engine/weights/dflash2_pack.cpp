@@ -46,7 +46,7 @@ struct GlwWriter {
     ofs.write(z.data(), (std::streamsize)z.size());
   }
 
-  void write_raw(const std::string& name, const void* data, uint64_t bytes, glw::TensorFmt fmt, uint32_t rows, uint32_t cols) {
+  void write_raw(const std::string& name, const void* data, uint64_t bytes, glw::TensorFmt fmt, uint32_t rows, uint32_t cols, float s2 = 1.f) {
     const uint64_t off = align_up(cur, glw::kAlign);
     if (off > cur) {
       std::vector<char> pad(off - cur, 0);
@@ -60,7 +60,7 @@ struct GlwWriter {
     e.fmt = fmt;
     e.rows = rows;
     e.cols = cols;
-    e.scale2 = 1.f;
+    e.scale2 = s2;
     e.crc32 = glw::crc32c_sw(data, bytes);
     entries.push_back(e);
     cur = off + bytes;
@@ -82,6 +82,13 @@ struct GlwWriter {
     kda::quant_pack_fp8_b128(data.data(), (int)rows, (int)cols, q.data(), s.data());
     write_raw(name, q.data(), q.size(), glw::kFP8_B128, rows, cols);
     write_raw(name + ".s", s.data(), s.size() * sizeof(float), glw::kF32, rows / 128, cols / 128);
+  }
+
+  void write_nvfp4_b16(const std::string& name, const std::vector<uint16_t>& data, uint32_t rows, uint32_t cols) {
+    std::vector<uint8_t> q((size_t)(rows / 8) * (cols / 64) * 288);
+    float s2 = 1.f;
+    kda::quant_pack_nvfp4_b16(data.data(), (int)rows, (int)cols, q.data(), &s2);
+    write_raw(name, q.data(), q.size(), glw::kNVFP4_B16, rows, cols, s2);
   }
 
   void finish(uint32_t rank) {
@@ -112,20 +119,22 @@ int main(int argc, char** argv) {
   std::string ckpt = "/srv/spark-llm/models/glm53-flash-dflash2-bf582e4e";
   std::string out_dir = "/srv/spark-llm/models/glm53-flash-pico";
   int rank = 0;
-  bool use_fp8 = true;
+  int mode = 2;  // 0=bf16, 1=fp8, 2=w4 (NVFP4_B16)
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--ckpt" && i + 1 < argc) ckpt = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
     else if (a == "--rank" && i + 1 < argc) rank = std::stoi(argv[++i]);
-    else if (a == "--bf16") use_fp8 = false;
-    else if (a == "--fp8") use_fp8 = true;
+    else if (a == "--bf16") mode = 0;
+    else if (a == "--fp8") mode = 1;
+    else if (a == "--w4") mode = 2;
   }
   dsw::Checkpoint ck = dsw::Checkpoint::open(ckpt);
   const std::string out_path = out_dir + "/dflash2_rank" + std::to_string(rank) + ".glw";
   GlwWriter w(out_path);
   auto write_mat = [&](const std::string& name, const std::vector<uint16_t>& data, uint32_t rows, uint32_t cols) {
-    if (use_fp8 && (rows % 128) == 0 && (cols % 128) == 0) w.write_fp8_b128(name, data, rows, cols);
+    if (mode == 2 && (rows % 8) == 0 && (cols % 64) == 0) w.write_nvfp4_b16(name, data, rows, cols);
+    else if (mode == 1 && (rows % 128) == 0 && (cols % 128) == 0) w.write_fp8_b128(name, data, rows, cols);
     else w.write_bf16_tiled(name, data, rows, cols);
   };
 

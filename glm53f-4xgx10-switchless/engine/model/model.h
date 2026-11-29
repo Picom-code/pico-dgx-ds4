@@ -77,6 +77,8 @@ struct LocalPick {
 };
 static_assert(sizeof(LocalPick) == 16, "LocalPick is 16 B");
 
+size_t sample_topp_ws_bytes(int max_rows);
+
 void sample_distributed(const comm::DevChannel& ch, const float* logits_local, int M, int rank,
                         const Sampling& sp, LocalPick* d_local, LocalPick* d_gathered,
                         Sampling* d_sp_ws, float* d_topp_ws, int32_t* d_out_toks, cudaStream_t st);
@@ -84,6 +86,10 @@ void sample_distributed_rows(const comm::DevChannel& ch, const float* logits_loc
                              const Sampling* d_rows_sp, bool any_top_p,
                              LocalPick* d_local, LocalPick* d_gathered,
                              float* d_topp_ws, int32_t* d_out_toks, cudaStream_t st);
+void verify_rejection_distributed(const comm::DevChannel& ch, const float* logits_local, int M, int rank,
+                                  const Sampling& sp, const int32_t* d_drafts, const int32_t* d_cand_ids,
+                                  const float* d_cand_qprobs, LocalPick* d_local, LocalPick* d_gathered,
+                                  Sampling* d_sp_ws, float* d_topp_ws, int32_t* d_out_toks, cudaStream_t st);
 
 struct ImgOverlay {
   int pos_start = 0;         // prompt position where this image span begins
@@ -124,9 +130,13 @@ class Model {
                   int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
 
   // Speculative verify step (single slot, M <= kMaxRows): KDA state is NOT mutated until commit_verify().
+  // When d_drafts/d_cand_ids/d_cand_qprobs are provided and sp.temperature > 0, runs exact Leviathan et al.
+  // lossless rejection sampling (min(1, p/q) + residual resampling).
   void step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
                    const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
-                   int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
+                   int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr,
+                   const int32_t* d_drafts = nullptr, const int32_t* d_cand_ids = nullptr,
+                   const float* d_cand_qprobs = nullptr);
   void commit_verify(int slot, int accept_n, int M, cudaStream_t st);
 
   // Single prefill chunk (for interleaved serving, vision overlays, and 4K-aligned KDA checkpoints).
@@ -198,6 +208,11 @@ class Model {
   // Step & prefill scratch buffers
   __nv_bfloat16 *d_sub_in_ = nullptr, *d_final_in_ = nullptr, *d_dense_h_ = nullptr, *d_sh_h_ = nullptr;
   __nv_bfloat16 *d_part_bf16_ = nullptr, *d_pf_taps_ = nullptr;
+  // Sequence-Parallel BF16 mHC buffers for prefill (M >= 64)
+  __nv_bfloat16 *d_mhc_fn_full_ = nullptr;  // [2*kLayers, 4, 24, 4096] BF16 (69 MiB)
+  __nv_bfloat16 *d_streams_sp_ = nullptr;   // [maxQ, 4, 4096] BF16 (32 MiB)
+  __nv_bfloat16 *d_sub_in_loc_ = nullptr;   // [maxQ, 4096] BF16 (8 MiB)
+  __nv_bfloat16 *d_pf_taps_loc_ = nullptr;  // [maxQ, 5, 4096] BF16 (40 MiB)
   float *d_part_ = nullptr, *d_ys_ = nullptr, *d_gate_logits_ = nullptr;
   float *d_sh_g_ = nullptr, *d_sh_u_ = nullptr, *d_logits_ = nullptr;
   int *d_route_idx_ = nullptr;

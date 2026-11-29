@@ -109,11 +109,23 @@ struct Writer {
     entries.push_back(e);
   }
 
-  void add_linear(const std::string& name, const std::vector<uint16_t>& bf16_rowmajor, int N, int K, bool use_fp8) {
-    if (!use_fp8) {
+  void add_linear(const std::string& name, const std::vector<uint16_t>& bf16_rowmajor, int N, int K, int mode) {
+    // mode: 0 = BF16T, 1 = FP8_B128, 2 = NVFP4_B16, 3 = FP8_ROW
+    if (mode == 0) {
       std::vector<uint8_t> tiled((size_t)N * K * 2);
       kda::pack_bf16_tiled(bf16_rowmajor.data(), N, K, tiled.data());
       add(name, tiled.data(), tiled.size(), kBF16T, N, K);
+    } else if (mode == 2) {
+      std::vector<uint8_t> q((size_t)(N / 8) * (K / 64) * 288);
+      float s2 = 1.0f;
+      kda::quant_pack_nvfp4_b16(bf16_rowmajor.data(), N, K, q.data(), &s2);
+      add(name, q.data(), q.size(), kNVFP4_B16, N, K, s2);
+    } else if (mode == 3) {
+      std::vector<uint8_t> q((size_t)N * K);
+      std::vector<float> s((size_t)N);
+      kda::quant_pack_fp8_row(bf16_rowmajor.data(), N, K, q.data(), s.data());
+      add(name, q.data(), q.size(), kFP8_ROW, N, K);
+      add(name + ".s", s.data(), s.size() * 4, kF32, N, 1);
     } else {
       std::vector<uint8_t> q((size_t)N * K);
       std::vector<float> s((size_t)(N / 128) * (K / 128));
@@ -151,14 +163,21 @@ static void pack_nvfp4_slice(const uint8_t* w, const uint8_t* s, int N, int K, u
   gx::pack_nvfp4(w, s, N, K, dst);
 }
 
-static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path, int rank, bool dense_fp8) {
+static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path, int rank, int dense_mode) {
+  // dense_mode: 0 = bf16, 1 = fp8 (KDA+shared FP8_B128, DSA+lm_head BF16),
+  //             2 = w4  (KDA+shared+DSA.o NVFP4_B16, DSA q_a/q_b/idx_wq_b + lm_head FP8_ROW)
   const auto t0 = std::chrono::steady_clock::now();
-  printf("[rank %d] converting -> %s (dense=%s)...\n", rank, out_path.c_str(), dense_fp8 ? "fp8" : "bf16");
+  const char* mname = dense_mode == 2 ? "w4" : (dense_mode == 1 ? "fp8" : "bf16");
+  printf("[rank %d] converting -> %s (dense=%s)...\n", rank, out_path.c_str(), mname);
   fflush(stdout);
 
   Writer wr(out_path);
   constexpr int kTP = 4;
   constexpr int kH = 4096;
+  const int kda_m = (dense_mode == 2) ? 2 : dense_mode;
+  const int dsa_q_m = (dense_mode == 2) ? 3 : 0;
+  const int dsa_o_m = (dense_mode == 2) ? 2 : 0;
+  const int lmh_m = (dense_mode == 2) ? 3 : 0;
 
   // Globals
   {
@@ -169,7 +188,7 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
     auto lmh = read_raw(ck, "lm_head.weight");
     const int vpart = 154880 / kTP;
     auto lmh_r = slice_rows_bf16(lmh, rank * vpart, vpart, kH);
-    wr.add_linear("lm_head", lmh_r, vpart, kH, false);  // lm_head stays BF16!
+    wr.add_linear("lm_head", lmh_r, vpart, kH, lmh_m);
   }
 
   for (int L = 0; L < 45; ++L) {
@@ -201,17 +220,17 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
       auto k = slice_rows_bf16(read_raw(ck, ap + "k_proj.weight"), ch0, 2048, kH);
       auto v = slice_rows_bf16(read_raw(ck, ap + "v_proj.weight"), ch0, 2048, kH);
       auto o = slice_cols_bf16(read_raw(ck, ap + "o_proj.weight"), kH, 8192, ch0, 2048);
-      wr.add_linear(p + "kda.q", q, 2048, kH, dense_fp8);
-      wr.add_linear(p + "kda.k", k, 2048, kH, dense_fp8);
-      wr.add_linear(p + "kda.v", v, 2048, kH, dense_fp8);
-      wr.add_linear(p + "kda.o", o, kH, 2048, dense_fp8);
+      wr.add_linear(p + "kda.q", q, 2048, kH, kda_m);
+      wr.add_linear(p + "kda.k", k, 2048, kH, kda_m);
+      wr.add_linear(p + "kda.v", v, 2048, kH, kda_m);
+      wr.add_linear(p + "kda.o", o, kH, 2048, kda_m);
 
       auto fa = slice_rows_bf16(read_raw(ck, ap + "f_a_proj.weight"), 0, 128, kH);
       auto ga = slice_rows_bf16(read_raw(ck, ap + "g_a_proj.weight"), 0, 128, kH);
       auto bp = slice_rows_bf16(read_raw(ck, ap + "b_proj.weight"), rank * 16, 16, kH);
-      wr.add_linear(p + "kda.fa", fa, 128, kH, false);
-      wr.add_linear(p + "kda.ga", ga, 128, kH, false);
-      wr.add_linear(p + "kda.b",  bp, 16,  kH, false);
+      wr.add_linear(p + "kda.fa", fa, 128, kH, 0);
+      wr.add_linear(p + "kda.ga", ga, 128, kH, 0);
+      wr.add_linear(p + "kda.b",  bp, 16,  kH, 0);
 
       auto fb = slice_rows_bf16(read_raw(ck, ap + "f_b_proj.weight"), ch0, 2048, 128);
       auto gb = slice_rows_bf16(read_raw(ck, ap + "g_b_proj.weight"), ch0, 2048, 128);
@@ -238,10 +257,10 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
       auto kva = slice_rows_bf16(read_raw(ck, ap + "kv_a_proj_with_mqa.weight"), 0, 512, kH);
       auto qb = slice_rows_bf16(read_raw(ck, ap + "q_b_proj.weight"), rank * 4096, 4096, 1536);
       auto op = slice_cols_bf16(read_raw(ck, ap + "o_proj.weight"), kH, 16384, rank * 4096, 4096);
-      wr.add_linear(p + "dsa.q_a", qa, 1536, kH, false);
-      wr.add_linear(p + "dsa.kv_a", kva, 512, kH, false);
-      wr.add_linear(p + "dsa.q_b", qb, 4096, 1536, false);
-      wr.add_linear(p + "dsa.o", op, kH, 4096, false);
+      wr.add_linear(p + "dsa.q_a", qa, 1536, kH, dsa_q_m);
+      wr.add_linear(p + "dsa.kv_a", kva, 512, kH, 0);
+      wr.add_linear(p + "dsa.q_b", qb, 4096, 1536, dsa_q_m);
+      wr.add_linear(p + "dsa.o", op, kH, 4096, dsa_o_m);
 
       auto qan = read_raw(ck, ap + "q_a_layernorm.weight");
       auto kvan = read_raw(ck, ap + "kv_a_layernorm.weight");
@@ -265,10 +284,10 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
       auto iwk = slice_rows_bf16(read_raw(ck, ap + "indexer.wk.weight"), 0, 128, kH);
       auto igt = slice_rows_bf16(read_raw(ck, ap + "indexer.index_kpool_compress_gate"), 0, 128, kH);
       auto iwp = slice_rows_bf16(read_raw(ck, ap + "indexer.weights_proj.weight"), 0, 32, kH);
-      wr.add_linear(p + "dsa.idx_wq_b", iqb, 4096, 1536, false);
-      wr.add_linear(p + "dsa.idx_wk", iwk, 128, kH, false);
-      wr.add_linear(p + "dsa.idx_gate", igt, 128, kH, false);
-      wr.add_linear(p + "dsa.idx_wproj", iwp, 32, kH, false);
+      wr.add_linear(p + "dsa.idx_wq_b", iqb, 4096, 1536, dsa_q_m);
+      wr.add_linear(p + "dsa.idx_wk", iwk, 128, kH, 0);
+      wr.add_linear(p + "dsa.idx_gate", igt, 128, kH, 0);
+      wr.add_linear(p + "dsa.idx_wproj", iwp, 32, kH, 0);
       auto knw = read_raw(ck, ap + "indexer.k_norm.weight");
       auto knb = read_raw(ck, ap + "indexer.k_norm.bias");
       auto ape = read_raw(ck, ap + "indexer.index_kpool_compress_ape");
@@ -308,16 +327,16 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
       // Router gate + bias
       auto gw = slice_rows_bf16(read_raw(ck, mp + "gate.weight"), 0, 288, kH);
       auto gb = read_raw(ck, mp + "gate.e_score_correction_bias");
-      wr.add_linear(p + "moe.gate_w", gw, 288, kH, false);
+      wr.add_linear(p + "moe.gate_w", gw, 288, kH, 0);
       wr.add(p + "moe.gate_b", gb.data(), gb.size(), kF32, 1, 288);
 
       // Shared expert (TP=4 split intermediate 2048 -> 512/rank)
       auto sg = slice_rows_bf16(read_raw(ck, mp + "shared_experts.gate_proj.weight"), rank * 512, 512, kH);
       auto su = slice_rows_bf16(read_raw(ck, mp + "shared_experts.up_proj.weight"), rank * 512, 512, kH);
       auto sd = slice_cols_bf16(read_raw(ck, mp + "shared_experts.down_proj.weight"), kH, 2048, rank * 512, 512);
-      wr.add_linear(p + "moe.sh_g", sg, 512, kH, dense_fp8);
-      wr.add_linear(p + "moe.sh_u", su, 512, kH, dense_fp8);
-      wr.add_linear(p + "moe.sh_d", sd, kH, 512, dense_fp8);
+      wr.add_linear(p + "moe.sh_g", sg, 512, kH, kda_m);
+      wr.add_linear(p + "moe.sh_u", su, 512, kH, kda_m);
+      wr.add_linear(p + "moe.sh_d", sd, kH, 512, kda_m);
 
       // 288 routed NVFP4 experts -> parallel pack into single layer pool!
       const size_t mb = gx::mat_bytes(gx::kNVFP4, 512, kH);  // 1,179,648 B (same for gate, up, down!)
@@ -366,7 +385,7 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
     }
   }
 
-  wr.finish((uint32_t)rank, kTP, dense_fp8 ? 1u : 0u);
+  wr.finish((uint32_t)rank, kTP, (uint32_t)dense_mode);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   printf("[rank %d] DONE: %zu tensors, %.2f GiB in %.1fs\n", rank, wr.entries.size(), wr.pos / (double)(1ull << 30), sec);
 }
@@ -374,22 +393,25 @@ static void convert_rank(const dsw::Checkpoint& ck, const std::string& out_path,
 int main(int argc, char** argv) {
   std::string ckpt = "/srv/spark-llm/models/glm53-flash-nvfp4-nvidia";
   std::string out_dir = "/srv/spark-llm/models/glm53-flash-pico";
-  bool dense_fp8 = true;
+  int dense_mode = 2;  // 0=bf16, 1=fp8, 2=w4
   int only_rank = -1;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--ckpt" && i + 1 < argc) ckpt = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
-    else if (a == "--dense" && i + 1 < argc) { std::string d = argv[++i]; dense_fp8 = (d == "fp8"); }
+    else if (a == "--dense" && i + 1 < argc) {
+      std::string d = argv[++i];
+      dense_mode = (d == "w4") ? 2 : (d == "fp8" ? 1 : 0);
+    }
     else if (a == "--rank" && i + 1 < argc) only_rank = std::stoi(argv[++i]);
   }
   std::filesystem::create_directories(out_dir);
   dsw::Checkpoint ck = dsw::Checkpoint::open(ckpt);
   printf("Opened checkpoint %s (%zu tensors across %zu shards)\n", ckpt.c_str(), ck.tensors.size(), ck.shards.size());
-  const std::string tag = dense_fp8 ? "fp8" : "bf16";
+  const std::string tag = dense_mode == 2 ? "w4" : (dense_mode == 1 ? "fp8" : "bf16");
   for (int r = 0; r < 4; ++r) {
     if (only_rank >= 0 && r != only_rank) continue;
-    convert_rank(ck, out_dir + "/rank" + std::to_string(r) + "." + tag + ".glw", r, dense_fp8);
+    convert_rank(ck, out_dir + "/rank" + std::to_string(r) + "." + tag + ".glw", r, dense_mode);
   }
   return 0;
 }

@@ -57,6 +57,14 @@ void post_update(float* streams, const float* post, const float* comb, const flo
 void post_update_bf16(float* streams, const float* post, const float* comb, const __nv_bfloat16* y_sublayer,
                       int M, cudaStream_t st);
 
+// Fused decode boundary (M < 16, TP=4): updates 4 FP32 streams in-place from BF16 y_sublayer,
+// optionally captures 4-stream mean tap (when out_mean != nullptr), and directly computes the
+// next sublayer's partial28 from stream `rank` without re-reading `streams` from DRAM!
+void post_and_pre_partial_4096(float* streams, const float* post, const float* comb,
+                               const __nv_bfloat16* y_sublayer, int M,
+                               const __nv_bfloat16* next_fn_slice, int rank, float* partial28,
+                               __nv_bfloat16* out_mean, int n_taps, int tap_idx, cudaStream_t st);
+
 // Optional mean capture of the 4 streams (used for DFlash2 taps at layers 5,14,24,33,42).
 // Writes out_mean[(m * n_taps + tap_idx) * kH + h] so rows are [M, n_taps, 4096] contiguous!
 void capture_mean_bf16(const float* streams, int M, __nv_bfloat16* out_mean, cudaStream_t st,
@@ -65,5 +73,22 @@ void capture_mean_bf16(const float* streams, int M, __nv_bfloat16* out_mean, cud
 // Model exit after layer 44: mean of 4 streams -> RMSNorm(final_norm, eps=1e-5) -> [M, 4096] BF16
 void final_collapse_norm(const float* streams, const __nv_bfloat16* final_norm, int M,
                          __nv_bfloat16* out_bf16, cudaStream_t st);
+
+// ---- Sequence-Parallel BF16 mHC for prefill (each rank owns n_local <= Q rows in BF16; ZERO mhc_ar!) ----
+void embed_broadcast_sp_bf16(const __nv_bfloat16* emb_table, const int32_t* tokens_local, int n_local,
+                             __nv_bfloat16* streams_sp, cudaStream_t st);
+void overlay_rows_sp_bf16(const __nv_bfloat16* x, int dst_row0, int n_rows,
+                          __nv_bfloat16* streams_sp, cudaStream_t st);
+// fn_full layout: [4][24][4096] BF16 (direct allgather of each rank's [24, 4096] slice).
+void pre_sp_bf16(const __nv_bfloat16* streams_sp, int n_local,
+                 const __nv_bfloat16* fn_full, const SublayerW& w,
+                 float* partial28, float* pre, float* post, float* comb,
+                 __nv_bfloat16* sublayer_in_local, cudaStream_t st);
+void post_update_sp_bf16(__nv_bfloat16* streams_sp, const float* post, const float* comb,
+                         const __nv_bfloat16* y_local_bf16, int n_local, cudaStream_t st);
+void capture_mean_sp_bf16(const __nv_bfloat16* streams_sp, int n_local,
+                          __nv_bfloat16* out_mean_local, cudaStream_t st, int n_taps, int tap_idx);
+void final_collapse_norm_sp_bf16(const __nv_bfloat16* streams_sp, const __nv_bfloat16* final_norm,
+                                 int row_idx, __nv_bfloat16* out_1row_bf16, cudaStream_t st);
 
 }  // namespace mhc

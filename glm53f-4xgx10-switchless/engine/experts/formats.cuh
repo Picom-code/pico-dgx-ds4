@@ -180,6 +180,16 @@ __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, u
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void mma_nvf4_m16n8k64(
+    float d[4], const uint32_t a[4], const uint32_t b[2], uint32_t sfa, uint32_t sfb) {
+  asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+        "r"(b[0]), "r"(b[1]),
+        "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
+        "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
 __device__ __forceinline__ uint4 ldg_stream128(const void* p) {
   uint4 r;
   asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -246,6 +256,80 @@ __device__ __forceinline__ void route_warp(const float* __restrict__ logits_row,
     if (lane == k) idx[k] = ids[k], wout[k] = picked[k] / sum * 2.5f;
 }
 
+// Batch-aware expert re-routing (GLM53F_OEA=K0,KP,MINROWS; off by default):
+// Phase 1: find row's top-kp experts + scores, publish top-k0 into cmask.
+__device__ __forceinline__ void route_warp_oea_p1(const float* __restrict__ logits_row, const float* __restrict__ bias,
+                                                  int lane, int k0, int kp, int ids[16], float scs[16],
+                                                  uint32_t* cmask) {
+  float s[kRJ], key[kRJ];
+#pragma unroll
+  for (int j = 0; j < kRJ; ++j) {
+    const int e = lane + 32 * j;
+    if (e < kE) {
+      s[j] = route_sigmoid(__ldcg(logits_row + e));
+      key[j] = s[j] + __ldg(bias + e);
+    } else {
+      s[j] = 0.f, key[j] = -INFINITY;
+    }
+  }
+  for (int k = 0; k < kp; ++k) {
+    float bv = -INFINITY;
+    int bj = 0;
+#pragma unroll
+    for (int j = 0; j < kRJ; ++j)
+      if (key[j] > bv) bv = key[j], bj = j;
+    int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
+    }
+    ids[k] = be;
+    float sv = 0.f;
+#pragma unroll
+    for (int j = 0; j < kRJ; ++j)
+      if (lane + 32 * j == be) sv = s[j], key[j] = -INFINITY;
+    scs[k] = __shfl_sync(0xffffffffu, sv, be & 31);
+    if (lane == 0 && k < k0 && be < kE) atomicOr(&cmask[be >> 5], 1u << (be & 31));
+  }
+}
+
+// Phase 2: keep top-k0, prefer cmask hits among top-kp, fallback to natural top-8, renormalize.
+__device__ __forceinline__ void route_warp_oea_p2(int lane, int k0, int kp, const int ids[16], const float scs[16],
+                                                  const uint32_t* cmask, int* idx, float* wout) {
+  int cid[8];
+  float picked[8];
+  int n = 0;
+  uint32_t used = 0;
+  for (int k = 0; k < k0; ++k) {
+    cid[n] = ids[k];
+    picked[n] = scs[k];
+    ++n;
+    used |= 1u << k;
+  }
+  for (int k = k0; k < kp && n < 8; ++k) {
+    const int e = ids[k];
+    if (e < kE && ((cmask[e >> 5] >> (e & 31)) & 1u)) {
+      cid[n] = e;
+      picked[n] = scs[k];
+      ++n;
+      used |= 1u << k;
+    }
+  }
+  for (int k = k0; k < kp && n < 8; ++k) {
+    if (!((used >> k) & 1u)) {
+      cid[n] = ids[k];
+      picked[n] = scs[k];
+      ++n;
+    }
+  }
+  const float sum = route_sum8(picked) + 1e-20f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k)
+    if (lane == k) idx[k] = cid[k], wout[k] = picked[k] / sum * 2.5f;
+}
+
 // ---- the routed formats as kernel template parameters ----------------------------------------------------------
 // A block is 8 rows x kBK k (kU units of 128 k); lane l = 4 g + t holds row g of it and, in unit jj, the 32
 // values k = 128 jj + 64 q + 16 t + i (q = 0, 1; i < 16), two groups of 16 that each feed four m16n8k16 MMAs as
@@ -270,6 +354,27 @@ struct FmtNVFP4 {
   __device__ static __forceinline__ void dec(const Raw& r, int jj, int q, uint32_t (&o)[8]) {
     const uint32_t sc = ((jj < 2 ? r.s.x : r.s.y) >> (8 * (2 * (jj & 1) + q))) & 0xFFu;
     q4_widen16(w(r.v[jj], 2 * q), w(r.v[jj], 2 * q + 1), e4m3_to_bf16x2(sc, 0x1p96f), o);
+  }
+  // Extract native SM121a mma_nvf4_m16n8k64 B-operand (b[2] + packed ue4m3 sfb) directly from Raw via 4-lane shuffle!
+  __device__ static __forceinline__ void b_frag_nvf4(const Raw& r, int jj, int q, int lane,
+                                                     uint32_t b[2], uint32_t& sfb) {
+    const int g = lane >> 2, t = lane & 3;
+    const uint32_t lo = w(r.v[jj], 2 * q);
+    const uint32_t hi = w(r.v[jj], 2 * q + 1);
+    const uint32_t sc = ((jj < 2 ? r.s.x : r.s.y) >> (8 * (2 * (jj & 1) + q))) & 0xFFu;
+    const int s0 = 4 * g + (t >> 1);
+    const int s1 = 4 * g + 2 + (t >> 1);
+    const uint32_t lo0 = __shfl_sync(0xffffffffu, lo, s0);
+    const uint32_t hi0 = __shfl_sync(0xffffffffu, hi, s0);
+    const uint32_t lo1 = __shfl_sync(0xffffffffu, lo, s1);
+    const uint32_t hi1 = __shfl_sync(0xffffffffu, hi, s1);
+    b[0] = (t & 1) ? hi0 : lo0;
+    b[1] = (t & 1) ? hi1 : lo1;
+    const uint32_t c0 = __shfl_sync(0xffffffffu, sc, 4 * g + 0);
+    const uint32_t c1 = __shfl_sync(0xffffffffu, sc, 4 * g + 1);
+    const uint32_t c2 = __shfl_sync(0xffffffffu, sc, 4 * g + 2);
+    const uint32_t c3 = __shfl_sync(0xffffffffu, sc, 4 * g + 3);
+    sfb = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
   }
 };
 // INT4 block (layout.h pack_int4): values as NVFP4's (unit jj at 512 jj + 16 l, byte 8 q + i / 2); the lane's

@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
   comm::Options cop;
   cop.fleet = fleet;
   cop.rank = rank;
-  cop.cap = 32ull << 20;
+  cop.cap = 4ull << 20;
   cop.port = 18624;
   comm::Ring ring(cop);
   const comm::DevChannel ch = ring.dev();
@@ -84,6 +84,35 @@ int main(int argc, char** argv) {
   glm53f::Sampling sp;
   sp.temperature = 0.f;
   int32_t next_tok = 0;
+
+  if (do_profile && prefill_bench == 0) {
+    for (int M : {1, 2, 4, 8}) {
+      int32_t *d_t, *d_o; int *d_p, *d_s;
+      CUDA_CHECK(cudaMalloc(&d_t, M*4)); CUDA_CHECK(cudaMalloc(&d_o, M*4));
+      CUDA_CHECK(cudaMalloc(&d_p, M*4)); CUDA_CHECK(cudaMalloc(&d_s, M*4));
+      std::vector<int32_t> ht(M); std::vector<int> hp(M), hs(M, 0);
+      for (int i = 0; i < M; ++i) { ht[i] = 1000 + i * 7919; hp[i] = 64 + i; }
+      CUDA_CHECK(cudaMemcpy(d_t, ht.data(), M*4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(d_p, hp.data(), M*4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(d_s, hs.data(), M*4, cudaMemcpyHostToDevice));
+      model.reset_slot(0, st);
+      model.step(d_t, d_p, d_s, M, sp, d_o, st, 128);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      auto pf = model.profile_step(d_t, d_p, d_s, M, sp, d_o, st, 128, false);
+      if (ch.rank == 0) {
+        float tot = pf.mhc_compute + pf.mhc_ar + pf.kda + pf.dsa + pf.attn_ar +
+                    pf.dense_mlp + pf.moe_route + pf.moe_shared + pf.moe_routed + pf.mlp_ar + pf.lm_head;
+        printf("[rank 0] Decode Profile M=%d (sum=%.2f ms = %.1f step/s):\n"
+               "  mhc_compute=%.2f  mhc_ar=%.2f\n"
+               "  kda(34L)=%.2f     dsa(11L)=%.2f    attn_ar=%.2f\n"
+               "  dense(3L)=%.2f    route(42L)=%.2f  shared(42L)=%.2f  routed(42L)=%.2f  mlp_ar=%.2f  lm_head=%.2f\n",
+               M, tot, 1000.0f/tot, pf.mhc_compute, pf.mhc_ar, pf.kda, pf.dsa, pf.attn_ar,
+               pf.dense_mlp, pf.moe_route, pf.moe_shared, pf.moe_routed, pf.mlp_ar, pf.lm_head);
+      }
+      cudaFree(d_t); cudaFree(d_o); cudaFree(d_p); cudaFree(d_s);
+    }
+    cudaStreamDestroy(st); model.destroy(); return 0;
+  }
 
   if (prefill_bench > 0) {
     std::vector<int32_t> big(prefill_bench);

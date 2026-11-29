@@ -58,6 +58,50 @@ enum CmdType : uint32_t {
   kCmdShutdown = 99,
 };
 
+struct RingBus {
+  comm::Ring* ring = nullptr;
+  int rank = 0;
+  static constexpr size_t kEnvBytes = 256;
+  static constexpr size_t kInlineMax = kEnvBytes - 4;
+  static constexpr size_t kPiece = 65536;
+  std::vector<uint8_t> all_env = std::vector<uint8_t>(4 * kEnvBytes);
+  std::vector<uint8_t> mine_env = std::vector<uint8_t>(kEnvBytes);
+  std::vector<uint8_t> all_chunk = std::vector<uint8_t>(4 * kPiece);
+  std::vector<uint8_t> mine_chunk = std::vector<uint8_t>(kPiece);
+
+  void init(comm::Ring* r, int rk) { ring = r; rank = rk; }
+  void close_all() {}
+
+  void bcast_send(const void* data, size_t n) {
+    const uint32_t len = (uint32_t)n;
+    std::memcpy(mine_env.data(), &len, 4);
+    const size_t inl = std::min(n, kInlineMax);
+    if (inl > 0) std::memcpy(mine_env.data() + 4, data, inl);
+    ring->allgather_host(mine_env.data(), all_env.data(), kEnvBytes);
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t off = inl; off < n; off += kPiece) {
+      const size_t c = std::min(kPiece, n - off);
+      std::memcpy(mine_chunk.data(), p + off, c);
+      ring->allgather_host(mine_chunk.data(), all_chunk.data(), c);
+    }
+  }
+
+  bool bcast_recv(std::vector<uint8_t>& out) {
+    ring->allgather_host(mine_env.data(), all_env.data(), kEnvBytes);
+    uint32_t len = 0;
+    std::memcpy(&len, all_env.data(), 4);
+    out.resize(len);
+    const size_t inl = std::min((size_t)len, kInlineMax);
+    if (inl > 0) std::memcpy(out.data(), all_env.data() + 4, inl);
+    for (size_t off = inl; off < (size_t)len; off += kPiece) {
+      const size_t c = std::min(kPiece, (size_t)len - off);
+      ring->allgather_host(mine_chunk.data(), all_chunk.data(), c);
+      std::memcpy(out.data() + off, all_chunk.data(), c);
+    }
+    return true;
+  }
+};
+
 struct BufWriter {
   std::vector<uint8_t> b;
   template <class T>
@@ -278,6 +322,7 @@ struct RankExec {
 
   // Device buffers for steps / verify / taps / image overlays
   int32_t *d_tok = nullptr, *d_out = nullptr, *d_drafts = nullptr;
+  float *d_dprobs = nullptr;
   int *d_pos = nullptr, *d_slot = nullptr;
   glm53f::Sampling *d_rows_sp = nullptr;
   __nv_bfloat16 *d_taps = nullptr;        // [max_chunk, 5, 4096]
@@ -297,6 +342,7 @@ struct RankExec {
     CUDA_CHECK(cudaMalloc(&d_tok,     glm53f::kMaxRows * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_out,     glm53f::kMaxRows * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_drafts,  dflash2::kDraftSteps * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_dprobs,  dflash2::kDraftSteps * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_pos,     glm53f::kMaxRows * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_slot,    glm53f::kMaxRows * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_rows_sp, glm53f::kMaxRows * sizeof(glm53f::Sampling)));
@@ -316,6 +362,7 @@ struct RankExec {
     if (d_tok) cudaFree(d_tok);
     if (d_out) cudaFree(d_out);
     if (d_drafts) cudaFree(d_drafts);
+    if (d_dprobs) cudaFree(d_dprobs);
     if (d_pos) cudaFree(d_pos);
     if (d_slot) cudaFree(d_slot);
     if (d_rows_sp) cudaFree(d_rows_sp);
@@ -444,7 +491,7 @@ struct RankExec {
         const int M = rd.get<int>();
         const int max_ctx = rd.get<int>();
         const int any_top_p = rd.get<int>();
-        const int capture_taps = rd.get<int>();
+        const int tap_mask = rd.get<int>();
         const int32_t* toks = reinterpret_cast<const int32_t*>(rd.ptr((size_t)M * sizeof(int32_t)));
         const int* poss     = reinterpret_cast<const int*>(rd.ptr((size_t)M * sizeof(int)));
         const int* sls      = reinterpret_cast<const int*>(rd.ptr((size_t)M * sizeof(int)));
@@ -454,7 +501,14 @@ struct RankExec {
         CUDA_CHECK(cudaMemcpyAsync(d_slot, sls, (size_t)M * sizeof(int), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_rows_sp, sps, (size_t)M * sizeof(glm53f::Sampling), cudaMemcpyHostToDevice, st));
         model.step_batch(d_tok, d_pos, d_slot, M, d_rows_sp, any_top_p != 0, d_out, st, max_ctx,
-                         capture_taps ? d_taps : nullptr);
+                         (tap_mask != 0 && use_dflash2) ? d_taps : nullptr);
+        if (tap_mask != 0 && use_dflash2) {
+          for (int m = 0; m < M; ++m) {
+            if ((tap_mask >> m) & 1) {
+              drafter.ingest_context(d_taps + (size_t)m * 5 * glm53f::kH, 1, poss[m], sls[m], st);
+            }
+          }
+        }
         std::vector<int32_t> out(M);
         CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
@@ -495,21 +549,58 @@ struct RankExec {
         const int sl = rd.get<int>();
         const int32_t anchor = rd.get<int32_t>();
         const int pos = rd.get<int>();
-        const int nd = rd.get<int>();
-        const int max_ctx = rd.get<int>();
+        const int max_nd = rd.get<int>();
+        const int use_conf = rd.get<int>();
+        const float ak_cal = rd.get<float>();
+        float cost_ms[8];
+        std::memcpy(cost_ms, rd.ptr(8 * sizeof(float)), 8 * sizeof(float));
         const auto sp = rd.get<glm53f::Sampling>();
         const auto dsc = rd.get<dflash2::SampleCfg>();
-        const int M = 1 + nd;
+
+        static const bool timing_on = (std::getenv("GLM53F_TIMING") && std::getenv("GLM53F_TIMING")[0] == '1');
+        static double t_prop_acc = 0.0, t_ver_acc = 0.0, t_com_acc = 0.0;
+        static int t_cnt = 0;
+        const uint64_t tt0 = timing_on ? now_us() : 0;
+
         CUDA_CHECK(cudaMemcpyAsync(d_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, st));
-        drafter.propose_dev(d_tok, d_pos, sl, dsc, d_drafts, st);
+        drafter.propose_dev(d_tok, d_pos, sl, dsc, d_drafts, st, use_conf ? d_dprobs : nullptr);
+
+        int nd = max_nd;
+        if (use_conf && max_nd >= 3) {
+          float h_probs[dflash2::kDraftSteps];
+          CUDA_CHECK(cudaMemcpyAsync(h_probs, d_dprobs, sizeof(h_probs), cudaMemcpyDeviceToHost, st));
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          static constexpr int kCands[5] = {2, 3, 4, 5, 7};
+          float best_s = -1.f;
+          int best_k = std::min(3, max_nd);
+          for (int k : kCands) {
+            if (k > max_nd) continue;
+            float exp_tok = 1.0f, surv = 1.0f;
+            for (int i = 0; i < k; ++i) {
+              const float pi = std::max(0.05f, std::min(0.99f, h_probs[i] * ak_cal));
+              surv *= pi;
+              exp_tok += surv;
+            }
+            const float sc = exp_tok / std::max(cost_ms[k], 1.0f);
+            if (sc > best_s) { best_s = sc; best_k = k; }
+          }
+          nd = best_k;
+        } else if (timing_on) {
+          CUDA_CHECK(cudaStreamSynchronize(st));
+        }
+        const uint64_t tt1 = timing_on ? now_us() : 0;
+        const int M = 1 + nd;
+        const int max_ctx = pos + M;
         dflash2::Drafter::prep_verify_inputs(anchor, d_drafts, pos, sl, nd, d_tok, d_pos, d_slot, st);
-        model.step_verify(d_tok, d_pos, d_slot, M, sp, d_out, st, max_ctx, d_taps);
+        model.step_verify(d_tok, d_pos, d_slot, M, sp, d_out, st, max_ctx, d_taps,
+                          d_drafts, drafter.cand_ids(), drafter.cand_qprobs());
         int32_t h_dr[dflash2::kDraftSteps];
         int32_t h_vo[dflash2::kBlockSize];
         CUDA_CHECK(cudaMemcpyAsync(h_dr, d_drafts, (size_t)nd * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaMemcpyAsync(h_vo, d_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
+        const uint64_t tt2 = timing_on ? now_us() : 0;
         int matched = 0;
         bool hit_eos = false;
         while (matched < nd && h_vo[matched] == h_dr[matched]) {
@@ -520,7 +611,25 @@ struct RankExec {
         const int commit_n = hit_eos ? matched : (matched + 1);
         model.commit_verify(sl, commit_n, M, st);
         drafter.ingest_context(d_taps, commit_n, pos, sl, st);
-        if (h_out_toks) h_out_toks->assign(h_vo, h_vo + commit_n);
+        if (timing_on && h_out_toks) {
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          const uint64_t tt3 = now_us();
+          t_prop_acc += (tt1 - tt0) * 1e-3;
+          t_ver_acc  += (tt2 - tt1) * 1e-3;
+          t_com_acc  += (tt3 - tt2) * 1e-3;
+          if (++t_cnt % 100 == 0) {
+            fprintf(stderr, "TIMING(100 steps): propose=%.2f ms  verify=%.2f ms  commit+ingest=%.2f ms  sum=%.2f ms (nd=%d)\n",
+                    t_prop_acc / 100.0, t_ver_acc / 100.0, t_com_acc / 100.0,
+                    (t_prop_acc + t_ver_acc + t_com_acc) / 100.0, nd);
+            t_prop_acc = t_ver_acc = t_com_acc = 0.0;
+          }
+        }
+        if (h_out_toks) {
+          h_out_toks->clear();
+          h_out_toks->reserve((size_t)commit_n + 1);
+          h_out_toks->push_back(nd);
+          h_out_toks->insert(h_out_toks->end(), h_vo, h_vo + commit_n);
+        }
         break;
       }
       default: break;
@@ -675,21 +784,26 @@ int main(int argc, char** argv) {
   if (const char* fk = std::getenv("GLM53F_DRAFT_K"); fk && fk[0] >= '1' && fk[0] <= '7') {
     fixed_draft_k = fk[0] - '0';
   }
+  float ak_cal = 0.96f;
+  if (const char* ac = std::getenv("GLM53F_AK_CAL"); ac && ac[0]) {
+    ak_cal = std::max(0.50f, std::min(1.20f, std::stof(ac)));
+  }
   float ak_global_c[7] = {0.72f, 0.65f, 0.58f, 0.52f, 0.48f, 0.44f, 0.40f};
-  // Measured online per-K round cost (ms) on 4x GB10 (initialized from bench_experts physics)
-  float ak_cost_ms[8] = {24.5f, 26.5f, 29.5f, 34.0f, 38.5f, 43.0f, 47.0f, 52.0f};
+  // Measured online per-K round cost (ms) on 4x GB10 W4 (updated live via EMA)
+  float ak_cost_ms[8] = {20.0f, 23.0f, 26.5f, 28.5f, 30.5f, 32.5f, 34.5f, 36.5f};
 
   comm::Options cop;
   cop.fleet = fleet;
   cop.rank = rank;
-  cop.cap = 32ull << 20;
+  cop.cap = 4ull << 20;
   cop.port = port;
   comm::Ring ring(cop);
   const comm::DevChannel ch = ring.dev();
 
-  if (master_ip.empty()) master_ip = srv::parse_rank0_ip(fleet);
-  srv::CmdBus bus;
-  bus.init(ch.rank, 4, master_ip, ctrl_port);
+  (void)master_ip;
+  (void)ctrl_port;
+  RingBus bus;
+  bus.init(&ring, ch.rank);
 
   RankExec exec;
   exec.max_slots = slots;
@@ -1285,12 +1399,12 @@ int main(int argc, char** argv) {
         }
       }
 
-      // DFlash2 speculative step (fused single-broadcast + online Adaptive-K in {2,3,4,5,7}!)
+      // DFlash2 speculative step (fused single-broadcast + per-step confidence Adaptive-K in {2,3,4,5,7}!)
       if (!did_spec && use_dflash2 && s.dflash_valid && can_emit >= 2 &&
           ensure_pages(s, s.pos + dflash2::kBlockSize + 2)) {
-        const int want_k = fixed_draft_k > 0 ? fixed_draft_k : s.ak_k;
-        const int nd = std::min(want_k, std::min(dflash2::kDraftSteps, can_emit - 1));
-        const int M = 1 + nd;
+        const int max_nd = fixed_draft_k > 0 ? std::min(fixed_draft_k, can_emit - 1)
+                                             : std::min(dflash2::kDraftSteps, can_emit - 1);
+        const int use_conf = (fixed_draft_k == 0 && max_nd >= 3) ? 1 : 0;
 
         glm53f::Sampling sp;
         sp.temperature = s.sub.temperature;
@@ -1300,6 +1414,7 @@ int main(int argc, char** argv) {
 
         dflash2::SampleCfg dsc;
         dsc.temperature = s.sub.temperature;
+        dsc.top_p = sp.top_p;
         dsc.seed = s.rng_seed;
         dsc.step_salt = (uint64_t)s.pos;  // aligns with verify row k's step_salt = pos + k!
 
@@ -1308,58 +1423,26 @@ int main(int argc, char** argv) {
         wr.put(s.idx);
         wr.put(s.last_tok);
         wr.put(s.pos);
-        wr.put(nd);
-        wr.put(s.pos + M);
+        wr.put(max_nd);
+        wr.put(use_conf);
+        wr.put(ak_cal);
+        wr.put_bytes(ak_cost_ms, 8 * sizeof(float));
         wr.put(sp);
         wr.put(dsc);
-        std::vector<int32_t> committed;
+        std::vector<int32_t> res_vec;
         const uint64_t tr0 = now_us();
-        dispatch(wr, &committed);
+        dispatch(wr, &res_vec);
         const float round_ms = (float)(now_us() - tr0) / 1000.0f;
 
-        const int commit_n = (int)committed.size();
+        const int nd = res_vec.empty() ? max_nd : res_vec[0];
+        const int commit_n = std::max(0, (int)res_vec.size() - 1);
         const int matched = std::max(0, commit_n - 1);
         s.draft_steps += 1;
         s.draft_verified += (uint64_t)nd;
         s.draft_accepted += (uint64_t)matched;
 
-        // Online Adaptive-K update (100% lossless: only tunes draft count K in {2,3,4,5,7})
-        if (fixed_draft_k == 0 && nd >= 2 && nd <= 7) {
-          if (round_ms > 10.0f && round_ms < 120.0f) {
-            ak_cost_ms[nd] = 0.85f * ak_cost_ms[nd] + 0.15f * round_ms;
-          }
-          constexpr float kAlpha = 0.25f;
-          constexpr float kGAlpha = 0.05f;
-          for (int i = 0; i < matched && i < nd; ++i) {
-            s.ak_c[i] = (1.f - kAlpha) * s.ak_c[i] + kAlpha * 1.0f;
-            ak_global_c[i] = (1.f - kGAlpha) * ak_global_c[i] + kGAlpha * 1.0f;
-          }
-          if (matched < nd) {
-            s.ak_c[matched] = (1.f - kAlpha) * s.ak_c[matched];
-            ak_global_c[matched] = (1.f - kGAlpha) * ak_global_c[matched];
-            for (int i = matched + 1; i < 7; ++i) {
-              s.ak_c[i] = 0.90f * s.ak_c[i] + 0.10f * std::min(s.ak_c[i - 1], ak_global_c[i]);
-            }
-          } else {
-            // Accepted all nd drafts: lift untested deeper positions so K climbs quickly on code/lists
-            for (int i = nd; i < 7; ++i) {
-              const float target = std::min(0.95f, std::max(ak_global_c[i], s.ak_c[nd - 1] * 0.92f));
-              s.ak_c[i] = 0.70f * s.ak_c[i] + 0.30f * target;
-            }
-          }
-          static constexpr int kCands[5] = {2, 3, 4, 5, 7};
-          auto score_k = [&](int k) {
-            float exp_tok = 1.0f, surv = 1.0f;
-            for (int i = 0; i < k; ++i) { surv *= s.ak_c[i]; exp_tok += surv; }
-            return exp_tok / std::max(ak_cost_ms[k], 1.0f);
-          };
-          int best_k = s.ak_k;
-          float best_s = score_k(best_k) * 1.02f;  // 2% hysteresis margin
-          for (int k : kCands) {
-            float sc = score_k(k);
-            if (sc > best_s) { best_s = sc; best_k = k; }
-          }
-          s.ak_k = best_k;
+        if (fixed_draft_k == 0 && nd >= 2 && nd <= 7 && round_ms > 8.0f && round_ms < 100.0f) {
+          ak_cost_ms[nd] = 0.85f * ak_cost_ms[nd] + 0.15f * round_ms;
         }
 
         std::vector<int32_t> emit;
@@ -1368,7 +1451,7 @@ int main(int argc, char** argv) {
         for (int k = 0; k < commit_n; ++k) {
           s.hist_tokens.push_back(s.last_tok);
           ++s.pos;
-          const int32_t t = committed[k];
+          const int32_t t = res_vec[1 + k];
           emit.push_back(t);
           ++s.completion_tokens;
           if (copy_on) s.copy_src.feed(t);
@@ -1392,12 +1475,14 @@ int main(int argc, char** argv) {
     std::vector<glm53f::Sampling> b_sp;
     int max_ctx_hint = 0;
     bool any_top_p = false;
+    int tap_mask = 0;
     for (int si : dec_slots) {
       Slot& s = sls[si];
       if (!ensure_pages(s, s.pos + 2)) {
         finish_slot(s, fe::kContext);
         continue;
       }
+      if (use_dflash2 && s.dflash_valid && (int)b_idx.size() < 16) tap_mask |= (1 << (int)b_idx.size());
       b_idx.push_back(si);
       b_tok.push_back(s.last_tok);
       b_pos.push_back(s.pos);
@@ -1414,13 +1499,12 @@ int main(int argc, char** argv) {
     if (b_idx.empty()) continue;
 
     const int M = (int)b_idx.size();
-    const bool cap_lone_tap = (M == 1 && use_dflash2 && sls[b_idx[0]].dflash_valid);
     BufWriter wb;
     wb.put((uint32_t)kCmdStepBatch);
     wb.put(M);
     wb.put(max_ctx_hint);
     wb.put(any_top_p ? 1 : 0);
-    wb.put(cap_lone_tap ? 1 : 0);
+    wb.put(tap_mask);
     wb.put_bytes(b_tok.data(), (size_t)M * sizeof(int32_t));
     wb.put_bytes(b_pos.data(), (size_t)M * sizeof(int));
     wb.put_bytes(b_sl.data(),  (size_t)M * sizeof(int));
@@ -1428,22 +1512,12 @@ int main(int argc, char** argv) {
     std::vector<int32_t> bout;
     dispatch(wb, &bout);
 
-    if (cap_lone_tap) {
-      BufWriter wi;
-      wi.put((uint32_t)kCmdDFlashIngest);
-      wi.put(sls[b_idx[0]].idx);
-      wi.put(sls[b_idx[0]].pos);
-      wi.put(1);
-      dispatch(wi);
-    }
-
     const int max_ctx = kv_pages * dsa::kPage;
     for (int m = 0; m < M; ++m) {
       Slot& s = sls[b_idx[m]];
       s.hist_tokens.push_back(b_tok[m]);
       ++s.pos;
-      if (M > 1) s.dflash_valid = false;  // DFlash2 KV ring wasn't updated while batched
-      else if (s.dflash_valid) s.dflash_ctx_end = s.pos;
+      if (s.dflash_valid) s.dflash_ctx_end = s.pos;
 
       const int32_t t = bout[m];
       ++s.completion_tokens;

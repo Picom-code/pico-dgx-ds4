@@ -19,6 +19,8 @@ enum TensorFmt : uint32_t {
   kFP8_B128 = 3,   // 8x64 lane-tiled E4M3 (scales stored in separate "<name>.s" kF32 tensor)
   kNVFP4 = 4,      // gx::FmtNVFP4 blocks (2304 B per 8x512 block)
   kMatDesc = 5,    // gx::MatDesc array
+  kNVFP4_B16 = 6,  // 8x64 lane-tiled NVFP4 block-16 (288 B/blk, tensor scale2 in Entry::scale2)
+  kFP8_ROW = 7,    // 8x64 lane-tiled E4M3 with per-row F32 scales "<name>.s" [N]
 };
 
 struct alignas(64) Header {
