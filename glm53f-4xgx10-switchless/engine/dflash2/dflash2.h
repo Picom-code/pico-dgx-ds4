@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include "comm/ring.h"
@@ -91,8 +92,19 @@ class Drafter {
   void propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, int slot, const SampleCfg& sc,
                    int32_t* d_out_drafts, cudaStream_t st);
 
+  // Fill verify inputs [anchor, drafts[0..nd-1]] & positions [pos..pos+nd] & slot on GPU without host sync!
+  static void prep_verify_inputs(int32_t anchor, const int32_t* d_drafts, int pos, int slot, int nd,
+                                 int32_t* d_vtok, int* d_vpos, int* d_vslot, cudaStream_t st);
+
  private:
+  struct ProposeGraph {
+    int slot = -1;
+    const void* anc = nullptr;
+    const void* pos = nullptr;
+    cudaGraphExec_t exec = nullptr;
+  };
   void allreduce_f32_any(float* buf, size_t n, cudaStream_t st);
+  std::vector<ProposeGraph> prop_graphs_;
 
   glw::RankWeights rw_;
   comm::DevChannel ch_{};

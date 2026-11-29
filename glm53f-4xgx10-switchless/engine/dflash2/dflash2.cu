@@ -573,6 +573,10 @@ void Drafter::init(const std::string& glw_path, const comm::DevChannel& ch,
 }
 
 void Drafter::destroy() {
+  for (auto& g : prop_graphs_) {
+    if (g.exec) cudaGraphExecDestroy(g.exec);
+  }
+  prop_graphs_.clear();
   void* ps[] = {kv_k_, kv_v_, d_fc_in_, d_ctx_f_, d_ctx_norm_, d_ck_f_, d_cv_f_,
                 d_q_ids_, d_q_pos_, d_res_, d_h_, d_h2_, d_conv_delta_, d_q_f_, d_k_f_, d_v_f_,
                 d_q_b_, d_k_b_, d_v_b_, d_attn_o_, d_part_, d_mlp_g_, d_mlp_u_, d_mlp_h_,
@@ -611,81 +615,123 @@ void Drafter::ingest_context(const __nv_bfloat16* d_taps, int n_ctx, int pos0, i
   }
 }
 
+__global__ void __launch_bounds__(32) k_prep_verify_inputs(
+    int32_t anchor, const int32_t* __restrict__ drafts, int pos, int slot, int nd,
+    int32_t* __restrict__ vtok, int* __restrict__ vpos, int* __restrict__ vslot) {
+  const int i = threadIdx.x;
+  if (i <= nd) {
+    vtok[i] = (i == 0) ? anchor : drafts[i - 1];
+    vpos[i] = pos + i;
+    vslot[i] = slot;
+  }
+}
+
+void Drafter::prep_verify_inputs(int32_t anchor, const int32_t* d_drafts, int pos, int slot, int nd,
+                                 int32_t* d_vtok, int* d_vpos, int* d_vslot, cudaStream_t st) {
+  k_prep_verify_inputs<<<1, 32, 0, st>>>(anchor, d_drafts, pos, slot, nd, d_vtok, d_vpos, d_vslot);
+}
+
 void Drafter::propose_dev(const int32_t* d_anchor_tok, const int* d_pos_anchor, int slot,
                           const SampleCfg& sc, int32_t* d_out_drafts, cudaStream_t st) {
   const size_t slot_stride = (size_t)kLayers * kWindow * kKvHeads * kHeadDim;
   const size_t layer_stride = (size_t)kWindow * kKvHeads * kHeadDim;
 
-  k_init_query<<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-      d_anchor_tok, d_pos_anchor, embed_tokens_, d_q_ids_, d_q_pos_, d_res_);
+  auto run_body = [&]() {
+    k_init_query<<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+        d_anchor_tok, d_pos_anchor, embed_tokens_, d_q_ids_, d_q_pos_, d_res_);
 
-  for (int L = 0; L < kLayers; ++L) {
-    const auto& lb = layers_[L];
-    k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, (L == 0) ? nullptr : d_h_, lb.in_norm, kBlockSize, d_h_);
+    for (int L = 0; L < kLayers; ++L) {
+      const auto& lb = layers_[L];
+      k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, (L == 0) ? nullptr : d_h_, lb.in_norm, kBlockSize, d_h_);
 
-    // attention_conv.prepare
-    kda::linear_mat(lb.attn_conv.proj, d_h_, kBlockSize, d_conv_delta_, 1024, st);
-    k_grouped_conv<__nv_bfloat16><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-        d_h_, d_conv_delta_, lb.attn_conv.base, 0, d_h2_);
+      // attention_conv.prepare
+      kda::linear_mat(lb.attn_conv.proj, d_h_, kBlockSize, d_conv_delta_, 1024, st);
+      k_grouped_conv<__nv_bfloat16><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+          d_h_, d_conv_delta_, lb.attn_conv.base, 0, d_h2_);
 
-    // QKV projections + norm + RoPE + non-causal SWA-2048 attention + O proj
-    kda::LinearBatchItem qkv[3] = {
-        {lb.q_proj, d_q_f_, kQHeads * kHeadDim},
-        {lb.k_proj, d_k_f_, kKvHeads * kHeadDim},
-        {lb.v_proj, d_v_f_, kKvHeads * kHeadDim},
-    };
-    kda::linear_batch(d_h2_, kBlockSize, kH, qkv, 3, st);
-    k_qkv_norm_rope<<<dim3(kQHeads + 2 * kKvHeads, kBlockSize), 128, 0, st>>>(
-        d_q_f_, d_k_f_, d_v_f_, lb.q_norm, lb.k_norm, d_q_pos_, d_q_b_, d_k_b_, d_v_b_);
+      // QKV projections + norm + RoPE + non-causal SWA-2048 attention + O proj
+      kda::LinearBatchItem qkv[3] = {
+          {lb.q_proj, d_q_f_, kQHeads * kHeadDim},
+          {lb.k_proj, d_k_f_, kKvHeads * kHeadDim},
+          {lb.v_proj, d_v_f_, kKvHeads * kHeadDim},
+      };
+      kda::linear_batch(d_h2_, kBlockSize, kH, qkv, 3, st);
+      k_qkv_norm_rope<<<dim3(kQHeads + 2 * kKvHeads, kBlockSize), 128, 0, st>>>(
+          d_q_f_, d_k_f_, d_v_f_, lb.q_norm, lb.k_norm, d_q_pos_, d_q_b_, d_k_b_, d_v_b_);
 
-    const __nv_bfloat16* rk = kv_k_ + (size_t)slot * slot_stride + (size_t)L * layer_stride;
-    const __nv_bfloat16* rv = kv_v_ + (size_t)slot * slot_stride + (size_t)L * layer_stride;
-    k_dflash_swa_attn<<<dim3(kQHeads, kBlockSize), 128, 0, st>>>(
-        d_q_b_, d_k_b_, d_v_b_, rk, rv, d_pos_anchor, d_attn_o_);
+      const __nv_bfloat16* rk = kv_k_ + (size_t)slot * slot_stride + (size_t)L * layer_stride;
+      const __nv_bfloat16* rv = kv_v_ + (size_t)slot * slot_stride + (size_t)L * layer_stride;
+      k_dflash_swa_attn<<<dim3(kQHeads, kBlockSize), 128, 0, st>>>(
+          d_q_b_, d_k_b_, d_v_b_, rk, rv, d_pos_anchor, d_attn_o_);
 
-    kda::linear_mat(lb.o_proj, d_attn_o_, kBlockSize, d_part_, kH, st);
-    allreduce_f32_any(d_part_, (size_t)kBlockSize * kH, st);
+      kda::linear_mat(lb.o_proj, d_attn_o_, kBlockSize, d_part_, kH, st);
+      allreduce_f32_any(d_part_, (size_t)kBlockSize * kH, st);
 
-    // attention_conv.finish -> d_h_
-    k_grouped_conv<float><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-        d_part_, d_conv_delta_, lb.attn_conv.base, 1, d_h_);
+      // attention_conv.finish -> d_h_
+      k_grouped_conv<float><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+          d_part_, d_conv_delta_, lb.attn_conv.base, 1, d_h_);
 
-    // post_attention_layernorm (adds d_h_ to d_res_)
-    k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, d_h_, lb.post_norm, kBlockSize, d_h_);
+      // post_attention_layernorm (adds d_h_ to d_res_)
+      k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, d_h_, lb.post_norm, kBlockSize, d_h_);
 
-    // mlp_conv.prepare
-    kda::linear_mat(lb.mlp_conv.proj, d_h_, kBlockSize, d_conv_delta_, 1024, st);
-    k_grouped_conv<__nv_bfloat16><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-        d_h_, d_conv_delta_, lb.mlp_conv.base, 0, d_h2_);
+      // mlp_conv.prepare
+      kda::linear_mat(lb.mlp_conv.proj, d_h_, kBlockSize, d_conv_delta_, 1024, st);
+      k_grouped_conv<__nv_bfloat16><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+          d_h_, d_conv_delta_, lb.mlp_conv.base, 0, d_h2_);
 
-    // Qwen3 SwiGLU MLP
-    kda::LinearBatchItem gu[2] = {
-        {lb.gate_proj, d_mlp_g_, kInterPart},
-        {lb.up_proj,   d_mlp_u_, kInterPart},
-    };
-    kda::linear_batch(d_h2_, kBlockSize, kH, gu, 2, st);
-    k_silu_mul_bf16<<<(kBlockSize * kInterPart + 255) / 256, 256, 0, st>>>(
-        d_mlp_g_, d_mlp_u_, kBlockSize * kInterPart, d_mlp_h_);
-    kda::linear_mat(lb.down_proj, d_mlp_h_, kBlockSize, d_part_, kH, st);
-    allreduce_f32_any(d_part_, (size_t)kBlockSize * kH, st);
+      // Qwen3 SwiGLU MLP
+      kda::LinearBatchItem gu[2] = {
+          {lb.gate_proj, d_mlp_g_, kInterPart},
+          {lb.up_proj,   d_mlp_u_, kInterPart},
+      };
+      kda::linear_batch(d_h2_, kBlockSize, kH, gu, 2, st);
+      k_silu_mul_bf16<<<(kBlockSize * kInterPart + 255) / 256, 256, 0, st>>>(
+          d_mlp_g_, d_mlp_u_, kBlockSize * kInterPart, d_mlp_h_);
+      kda::linear_mat(lb.down_proj, d_mlp_h_, kBlockSize, d_part_, kH, st);
+      allreduce_f32_any(d_part_, (size_t)kBlockSize * kH, st);
 
-    // mlp_conv.finish -> d_h_
-    k_grouped_conv<float><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
-        d_part_, d_conv_delta_, lb.mlp_conv.base, 1, d_h_);
+      // mlp_conv.finish -> d_h_
+      k_grouped_conv<float><<<dim3(kH / 256, kBlockSize), 256, 0, st>>>(
+          d_part_, d_conv_delta_, lb.mlp_conv.base, 1, d_h_);
+    }
+
+    // Final add + norm -> d_h_ [8, 4096], then sample positions 1..7!
+    k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, d_h_, norm_, kBlockSize, d_h_);
+    const __nv_bfloat16* h_sample = d_h_ + kH;  // rows 1..7
+
+    // Target lm_head + CandidateSelector hidden_proj
+    kda::linear_mat(lm_head_, h_sample, kDraftSteps, d_logits_, kVocabPart, st);
+    kda::linear_mat(sel_hidden_proj_, h_sample, kDraftSteps, d_sel_h_, kSelRank, st);
+
+    // Exact local top-16 -> ring all-gather -> global top-16
+    k_local_top16<<<kDraftSteps, 256, 0, st>>>(d_logits_, ch_.rank, d_top_loc_);
+    comm::allgather(ch_, d_top_loc_, d_top_all_, (size_t)kDraftSteps * kSelTopK * sizeof(TopKEntry), st);
+    k_global_top16<<<kDraftSteps, 32, 0, st>>>(d_top_all_, d_cand_ids_, d_cand_logits_);
+  };
+
+  static const bool no_graph = (std::getenv("GLM53F_NO_GRAPH") && std::getenv("GLM53F_NO_GRAPH")[0] == '1');
+  if (no_graph || st == nullptr) {
+    run_body();
+  } else {
+    cudaGraphExec_t exec = nullptr;
+    for (const auto& g : prop_graphs_) {
+      if (g.slot == slot && g.anc == d_anchor_tok && g.pos == d_pos_anchor) { exec = g.exec; break; }
+    }
+    if (!exec) {
+      if (prop_graphs_.size() >= 16) {
+        cudaGraphExecDestroy(prop_graphs_.front().exec);
+        prop_graphs_.erase(prop_graphs_.begin());
+      }
+      cudaGraph_t gr = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+      run_body();
+      CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+      CUDA_CHECK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
+      CUDA_CHECK(cudaGraphDestroy(gr));
+      prop_graphs_.push_back({slot, d_anchor_tok, d_pos_anchor, exec});
+    }
+    CUDA_CHECK(cudaGraphLaunch(exec, st));
   }
-
-  // Final add + norm -> d_h_ [8, 4096], then sample positions 1..7!
-  k_add_rms_norm<<<kBlockSize, 256, 0, st>>>(d_res_, d_h_, norm_, kBlockSize, d_h_);
-  const __nv_bfloat16* h_sample = d_h_ + kH;  // rows 1..7
-
-  // Target lm_head + CandidateSelector hidden_proj
-  kda::linear_mat(lm_head_, h_sample, kDraftSteps, d_logits_, kVocabPart, st);
-  kda::linear_mat(sel_hidden_proj_, h_sample, kDraftSteps, d_sel_h_, kSelRank, st);
-
-  // Exact local top-16 -> ring all-gather (7*16*8 = 896 B/rank -> 16B aligned!) -> global top-16 -> walk!
-  k_local_top16<<<kDraftSteps, 256, 0, st>>>(d_logits_, ch_.rank, d_top_loc_);
-  comm::allgather(ch_, d_top_loc_, d_top_all_, (size_t)kDraftSteps * kSelTopK * sizeof(TopKEntry), st);
-  k_global_top16<<<kDraftSteps, 32, 0, st>>>(d_top_all_, d_cand_ids_, d_cand_logits_);
   k_candidate_walk<<<1, 256, 0, st>>>(
       d_anchor_tok, d_cand_ids_, d_cand_logits_, d_sel_h_, pred_cb_, succ_cb_, sc, d_out_drafts);
 }

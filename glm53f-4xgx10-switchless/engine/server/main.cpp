@@ -54,6 +54,7 @@ enum CmdType : uint32_t {
   kCmdStepBatch = 10,
   kCmdStepVerify = 11,
   kCmdCommitVerify = 12,
+  kCmdDFlashRound = 13,
   kCmdShutdown = 99,
 };
 
@@ -485,6 +486,38 @@ struct RankExec {
         if (ingest_pos0 >= 0 && use_dflash2 && accept_n > 0) {
           drafter.ingest_context(d_taps, accept_n, ingest_pos0, sl, st);
         }
+        break;
+      }
+      case kCmdDFlashRound: {
+        const int sl = rd.get<int>();
+        const int32_t anchor = rd.get<int32_t>();
+        const int pos = rd.get<int>();
+        const int nd = rd.get<int>();
+        const int max_ctx = rd.get<int>();
+        const auto sp = rd.get<glm53f::Sampling>();
+        const auto dsc = rd.get<dflash2::SampleCfg>();
+        const int M = 1 + nd;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, st));
+        drafter.propose_dev(d_tok, d_pos, sl, dsc, d_drafts, st);
+        dflash2::Drafter::prep_verify_inputs(anchor, d_drafts, pos, sl, nd, d_tok, d_pos, d_slot, st);
+        model.step_verify(d_tok, d_pos, d_slot, M, sp, d_out, st, max_ctx, d_taps);
+        int32_t h_dr[dflash2::kDraftSteps];
+        int32_t h_vo[dflash2::kBlockSize];
+        CUDA_CHECK(cudaMemcpyAsync(h_dr, d_drafts, (size_t)nd * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaMemcpyAsync(h_vo, d_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        int matched = 0;
+        bool hit_eos = false;
+        while (matched < nd && h_vo[matched] == h_dr[matched]) {
+          const int32_t t = h_vo[matched];
+          ++matched;
+          if (t == 154820 || t == 154827 || t == 154829) { hit_eos = true; break; }
+        }
+        const int commit_n = hit_eos ? matched : (matched + 1);
+        model.commit_verify(sl, commit_n, M, st);
+        drafter.ingest_context(d_taps, commit_n, pos, sl, st);
+        if (h_out_toks) h_out_toks->assign(h_vo, h_vo + commit_n);
         break;
       }
       default: break;
@@ -1240,30 +1273,11 @@ int main(int argc, char** argv) {
         }
       }
 
-      // DFlash2 speculative step (exact for T==0, T>0, and top_p<1 via coupled 32-bit Gumbel-max!)
+      // DFlash2 speculative step (fused single-broadcast propose+verify+commit+ingest!)
       if (!did_spec && use_dflash2 && s.dflash_valid && can_emit >= 2 &&
           ensure_pages(s, s.pos + dflash2::kBlockSize + 2)) {
-        dflash2::SampleCfg dsc;
-        dsc.temperature = s.sub.temperature;
-        dsc.seed = s.rng_seed;
-        dsc.step_salt = (uint64_t)s.pos;  // aligns with verify row k's step_salt = pos + k!
-
-        BufWriter wp;
-        wp.put((uint32_t)kCmdDFlashPropose);
-        wp.put(s.idx);
-        wp.put(s.last_tok);
-        wp.put(s.pos);
-        wp.put(dsc);
-        std::vector<int32_t> drafts;
-        dispatch(wp, &drafts);
-
         const int nd = std::min(dflash2::kDraftSteps, can_emit - 1);
         const int M = 1 + nd;
-        std::vector<int32_t> vtok(M);
-        std::vector<int> vpos(M);
-        vtok[0] = s.last_tok;
-        vpos[0] = s.pos;
-        for (int k = 0; k < nd; ++k) { vtok[1 + k] = drafts[k]; vpos[1 + k] = s.pos + 1 + k; }
 
         glm53f::Sampling sp;
         sp.temperature = s.sub.temperature;
@@ -1271,40 +1285,36 @@ int main(int argc, char** argv) {
         sp.seed = s.rng_seed;
         sp.step_salt = (uint64_t)s.pos;
 
-        BufWriter wv;
-        wv.put((uint32_t)kCmdStepVerify);
-        wv.put(M);
-        wv.put(s.pos + M);
-        wv.put(s.idx);
-        wv.put(1);  // capture_taps for DFlash2
-        wv.put(sp);
-        wv.put_bytes(vtok.data(), (size_t)M * sizeof(int32_t));
-        wv.put_bytes(vpos.data(), (size_t)M * sizeof(int));
-        std::vector<int32_t> vout;
-        dispatch(wv, &vout);
+        dflash2::SampleCfg dsc;
+        dsc.temperature = s.sub.temperature;
+        dsc.seed = s.rng_seed;
+        dsc.step_salt = (uint64_t)s.pos;  // aligns with verify row k's step_salt = pos + k!
 
-        int matched = 0;
-        while (matched < nd && vout[matched] == drafts[matched]) ++matched;
-        const int commit_n = matched + 1;
+        BufWriter wr;
+        wr.put((uint32_t)kCmdDFlashRound);
+        wr.put(s.idx);
+        wr.put(s.last_tok);
+        wr.put(s.pos);
+        wr.put(nd);
+        wr.put(s.pos + M);
+        wr.put(sp);
+        wr.put(dsc);
+        std::vector<int32_t> committed;
+        dispatch(wr, &committed);
+
+        const int commit_n = (int)committed.size();
+        const int matched = std::max(0, commit_n - 1);
         s.draft_steps += 1;
         s.draft_verified += (uint64_t)nd;
         s.draft_accepted += (uint64_t)matched;
-
-        BufWriter wc;
-        wc.put((uint32_t)kCmdCommitVerify);
-        wc.put(s.idx);
-        wc.put(commit_n);
-        wc.put(M);
-        wc.put(s.pos);  // ingest accepted taps into DFlash2!
-        dispatch(wc);
 
         std::vector<int32_t> emit;
         fe::DoneReason done_r = fe::kStop;
         bool ended = false;
         for (int k = 0; k < commit_n; ++k) {
-          s.hist_tokens.push_back(vtok[k]);
+          s.hist_tokens.push_back(s.last_tok);
           ++s.pos;
-          const int32_t t = vout[k];
+          const int32_t t = committed[k];
           emit.push_back(t);
           ++s.completion_tokens;
           if (copy_on) s.copy_src.feed(t);

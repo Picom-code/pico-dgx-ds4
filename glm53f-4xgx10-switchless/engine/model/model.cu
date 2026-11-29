@@ -196,8 +196,9 @@ void Model::reset_slot(int slot, cudaStream_t st) {
 }
 
 void Model::allreduce_f32_any(float* buf, size_t n, cudaStream_t st) {
-  // Use pipelined bulk RS+AG (0.875x wire) above 64 KiB; low-latency 1-shot ring AR below 64 KiB.
-  if (n * sizeof(float) <= (64ull << 10) && n * sizeof(float) <= ch_.cap) {
+  // Use single-phase low-latency ring AR for all decode/verify batches M<=16 (<= 256 KiB)
+  // so every M=1..16 shares identical rank-summation order (lossless batch=solo) and minimum latency.
+  if (n * sizeof(float) <= (256ull << 10) && n * sizeof(float) <= ch_.cap) {
     comm::allreduce_f32(ch_, buf, buf, n, st);
   } else {
     comm::allreduce_bulk_f32(ch_, buf, buf, n, st);
@@ -360,7 +361,6 @@ StepProfile Model::profile_step(const int32_t* d_tokens, const int* d_pos, const
 
 static int graph_ctx_bucket(int h) {
   if (h <= 0) return 0;
-  if (h < 128) return 127;
   if (h <= 2048) return 2048;
   if (h <= 16384) return 16384;
   if (h <= 65536) return 65536;
