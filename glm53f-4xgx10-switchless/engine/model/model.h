@@ -79,7 +79,17 @@ static_assert(sizeof(LocalPick) == 16, "LocalPick is 16 B");
 
 void sample_distributed(const comm::DevChannel& ch, const float* logits_local, int M, int rank,
                         const Sampling& sp, LocalPick* d_local, LocalPick* d_gathered,
-                        int32_t* d_out_toks, cudaStream_t st);
+                        Sampling* d_sp_ws, float* d_topp_ws, int32_t* d_out_toks, cudaStream_t st);
+void sample_distributed_rows(const comm::DevChannel& ch, const float* logits_local, int M, int rank,
+                             const Sampling* d_rows_sp, bool any_top_p,
+                             LocalPick* d_local, LocalPick* d_gathered,
+                             float* d_topp_ws, int32_t* d_out_toks, cudaStream_t st);
+
+struct ImgOverlay {
+  int pos_start = 0;         // prompt position where this image span begins
+  int n_rows = 0;            // number of 4096-dim BF16 rows
+  const __nv_bfloat16* d_rows = nullptr;  // device pointer [n_rows, 4096] BF16
+};
 
 struct StepProfile {
   float mhc_compute = 0.f;
@@ -108,11 +118,30 @@ class Model {
             const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
             int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
 
+  // Multi-session heterogeneous batch decode step (per-row Sampling array on device).
+  void step_batch(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                  const Sampling* d_rows_sp, bool any_top_p, int32_t* d_out_toks, cudaStream_t st,
+                  int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
+
   // Speculative verify step (single slot, M <= kMaxRows): KDA state is NOT mutated until commit_verify().
   void step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
                    const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
                    int max_ctx_hint = 0, __nv_bfloat16* d_taps = nullptr);
   void commit_verify(int slot, int accept_n, int M, cudaStream_t st);
+
+  // Single prefill chunk (for interleaved serving, vision overlays, and 4K-aligned KDA checkpoints).
+  // If sample_last is true, writes sampled next token after the last row of this chunk into d_out_tok [1].
+  void prefill_chunk(const int32_t* h_tokens, int n, int pos0, int slot,
+                     const ImgOverlay* imgs, int n_imgs,
+                     bool sample_last, const Sampling& sp, int32_t* d_out_tok,
+                     cudaStream_t st, __nv_bfloat16* d_taps_out = nullptr);
+
+  // Dynamic KV page table & KDA+DSA state checkpointing (host RAM buffer).
+  void set_slot_pages(int slot, const int* h_pages, int n_pages, cudaStream_t st);
+  size_t ckpt_bytes() const;
+  void save_ckpt(int slot, void* h_buf, cudaStream_t st) const;
+  void load_ckpt(int slot, const void* h_buf, cudaStream_t st);
+  void copy_slot_state(int dst_slot, int src_slot, cudaStream_t st);
 
   // Run one profiled step (non-graphed, synchronizes events) and fill per-component ms.
   StepProfile profile_step(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
@@ -162,6 +191,8 @@ class Model {
   float *d_route_w_ = nullptr;
   void *d_moe_dec_ws_ = nullptr, *d_moe_pf_ws_ = nullptr;
   LocalPick *d_pick_loc_ = nullptr, *d_pick_all_ = nullptr;
+  Sampling *d_sp_ws_ = nullptr;
+  float *d_topp_ws_ = nullptr;
   int32_t *d_tok_buf_ = nullptr;
   int *d_pos_buf_ = nullptr, *d_slot_buf_ = nullptr;
   int32_t *d_out_buf_ = nullptr;

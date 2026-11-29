@@ -160,6 +160,8 @@ void Model::init(const std::string& glw_path, const comm::DevChannel& ch, const 
   CUDA_CHECK(cudaMemset(d_moe_pf_ws_, 0, gx::prefill_ws_bytes(maxR)));
   CUDA_CHECK(cudaMalloc(&d_pick_loc_, (size_t)kMaxRows * sizeof(LocalPick)));
   CUDA_CHECK(cudaMalloc(&d_pick_all_, (size_t)kTP * kMaxRows * sizeof(LocalPick)));
+  CUDA_CHECK(cudaMalloc(&d_sp_ws_,    (size_t)kMaxRows * sizeof(Sampling)));
+  CUDA_CHECK(cudaMalloc(&d_topp_ws_,  (size_t)7 * kMaxRows * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_tok_buf_,  (size_t)maxR * sizeof(int32_t)));
   CUDA_CHECK(cudaMalloc(&d_pos_buf_,  (size_t)maxR * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_slot_buf_, (size_t)maxR * sizeof(int)));
@@ -176,7 +178,7 @@ void Model::destroy() {
   void* ps[] = {d_sub_in_, d_final_in_, d_dense_h_, d_sh_h_, d_part_bf16_, d_pf_taps_,
                 d_part_, d_ys_, d_gate_logits_,
                 d_sh_g_, d_sh_u_, d_logits_, d_route_idx_, d_route_w_, d_moe_dec_ws_, d_moe_pf_ws_,
-                d_pick_loc_, d_pick_all_, d_tok_buf_, d_pos_buf_, d_slot_buf_, d_out_buf_};
+                d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_tok_buf_, d_pos_buf_, d_slot_buf_, d_out_buf_};
   for (void* p : ps) if (p) cudaFree(p);
   rw_.free();
 }
@@ -344,7 +346,7 @@ StepProfile Model::profile_step(const int32_t* d_tokens, const int* d_pos, const
     timed(pf.lm_head, [&]() {
       mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
       kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
-      sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_toks, st);
+      sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_out_toks, st);
     });
   }
   CUDA_CHECK(cudaEventDestroy(e0));
@@ -359,7 +361,17 @@ void Model::step(const int32_t* d_tokens, const int* d_pos, const int* d_slot, i
   run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, nullptr);
   mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
   kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
-  sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_toks, st);
+  sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_out_toks, st);
+}
+
+void Model::step_batch(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                       const Sampling* d_rows_sp, bool any_top_p, int32_t* d_out_toks, cudaStream_t st,
+                       int max_ctx_hint, __nv_bfloat16* d_taps) {
+  mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
+  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, nullptr);
+  mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
+  kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+  sample_distributed_rows(ch_, d_logits_, M, ch_.rank, d_rows_sp, any_top_p, d_pick_loc_, d_pick_all_, d_topp_ws_, d_out_toks, st);
 }
 
 void Model::step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
@@ -369,11 +381,119 @@ void Model::step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_
   run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, &kda_spec_);
   mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
   kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
-  sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_toks, st);
+  sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_out_toks, st);
 }
 
 void Model::commit_verify(int slot, int accept_n, int M, cudaStream_t st) {
   kda::commit_spec(kda_st_, slot, kda_spec_, accept_n, M, st);
+}
+
+void Model::prefill_chunk(const int32_t* h_tokens, int n, int pos0, int slot,
+                          const ImgOverlay* imgs, int n_imgs,
+                          bool sample_last, const Sampling& sp, int32_t* d_out_tok,
+                          cudaStream_t st, __nv_bfloat16* d_taps_out) {
+  std::vector<int> h_pos(n), h_sl(n, slot);
+  std::iota(h_pos.begin(), h_pos.end(), pos0);
+  CUDA_CHECK(cudaMemcpyAsync(d_tok_buf_, h_tokens, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(d_pos_buf_, h_pos.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(d_slot_buf_, h_sl.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, st));
+
+  mhc::embed_broadcast(embed_tokens_, d_tok_buf_, n, mhc_st_.streams, st);
+  for (int i = 0; i < n_imgs; ++i) {
+    const int s0 = std::max(pos0, imgs[i].pos_start);
+    const int s1 = std::min(pos0 + n, imgs[i].pos_start + imgs[i].n_rows);
+    if (s0 < s1) {
+      mhc::overlay_rows(imgs[i].d_rows + (size_t)(s0 - imgs[i].pos_start) * kH,
+                        s0 - pos0, s1 - s0, mhc_st_.streams, st);
+    }
+  }
+  run_layers(n, d_pos_buf_, d_slot_buf_, true, slot, pos0 + n, d_taps_out, st, nullptr);
+  if (sample_last) {
+    mhc::final_collapse_norm(mhc_st_.streams + (size_t)(n - 1) * mhc::kFlat, final_norm_, 1, d_final_in_, st);
+    kda::linear_mat(lm_head_, d_final_in_, 1, d_logits_, kVocabPart, st);
+    sample_distributed(ch_, d_logits_, 1, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_out_tok, st);
+  }
+}
+
+void Model::set_slot_pages(int slot, const int* h_pages, int n_pages, cudaStream_t st) {
+  if (n_pages <= 0) return;
+  int* dst = dsa_pool_.page_table + (size_t)slot * dsa_pool_.max_pages_per_slot;
+  CUDA_CHECK(cudaMemcpyAsync(dst, h_pages, (size_t)n_pages * sizeof(int), cudaMemcpyHostToDevice, st));
+}
+
+size_t Model::ckpt_bytes() const {
+  const size_t kda_s = (size_t)kda::kLayers * kda::kHeads * kda::kDim * kda::kDim * sizeof(float);
+  const size_t kda_c = (size_t)kda::kLayers * 3 * kda::kHist * kda::kRankCh * sizeof(float);
+  const size_t dsa_r = (size_t)dsa::kLayers * dsa::kRawRing * (2 * dsa::kIdxDim) * sizeof(float);
+  return kda_s + kda_c + dsa_r;
+}
+
+void Model::save_ckpt(int slot, void* h_buf, cudaStream_t st) const {
+  uint8_t* p = static_cast<uint8_t*>(h_buf);
+  const size_t s_one = (size_t)kda::kHeads * kda::kDim * kda::kDim * sizeof(float);
+  const size_t c_one = (size_t)3 * kda::kHist * kda::kRankCh * sizeof(float);
+  const size_t r_one = (size_t)dsa::kRawRing * (2 * dsa::kIdxDim) * sizeof(float);
+  for (int i = 0; i < kda::kLayers; ++i) {
+    const float* src = kda_st_.S + (size_t)i * kda_st_.s_layer_stride() + (size_t)slot * kda::kHeads * kda::kDim * kda::kDim;
+    CUDA_CHECK(cudaMemcpyAsync(p, src, s_one, cudaMemcpyDeviceToHost, st));
+    p += s_one;
+  }
+  for (int i = 0; i < kda::kLayers; ++i) {
+    const float* src = kda_st_.conv + (size_t)i * kda_st_.c_layer_stride() + (size_t)slot * 3 * kda::kHist * kda::kRankCh;
+    CUDA_CHECK(cudaMemcpyAsync(p, src, c_one, cudaMemcpyDeviceToHost, st));
+    p += c_one;
+  }
+  for (int i = 0; i < dsa::kLayers; ++i) {
+    const float* src = dsa_pool_.raw_ring + (size_t)i * dsa_pool_.raw_layer_stride() + (size_t)slot * dsa::kRawRing * (2 * dsa::kIdxDim);
+    CUDA_CHECK(cudaMemcpyAsync(p, src, r_one, cudaMemcpyDeviceToHost, st));
+    p += r_one;
+  }
+  CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
+void Model::load_ckpt(int slot, const void* h_buf, cudaStream_t st) {
+  const uint8_t* p = static_cast<const uint8_t*>(h_buf);
+  const size_t s_one = (size_t)kda::kHeads * kda::kDim * kda::kDim * sizeof(float);
+  const size_t c_one = (size_t)3 * kda::kHist * kda::kRankCh * sizeof(float);
+  const size_t r_one = (size_t)dsa::kRawRing * (2 * dsa::kIdxDim) * sizeof(float);
+  for (int i = 0; i < kda::kLayers; ++i) {
+    float* dst = kda_st_.S + (size_t)i * kda_st_.s_layer_stride() + (size_t)slot * kda::kHeads * kda::kDim * kda::kDim;
+    CUDA_CHECK(cudaMemcpyAsync(dst, p, s_one, cudaMemcpyHostToDevice, st));
+    p += s_one;
+  }
+  for (int i = 0; i < kda::kLayers; ++i) {
+    float* dst = kda_st_.conv + (size_t)i * kda_st_.c_layer_stride() + (size_t)slot * 3 * kda::kHist * kda::kRankCh;
+    CUDA_CHECK(cudaMemcpyAsync(dst, p, c_one, cudaMemcpyHostToDevice, st));
+    p += c_one;
+  }
+  for (int i = 0; i < dsa::kLayers; ++i) {
+    float* dst = dsa_pool_.raw_ring + (size_t)i * dsa_pool_.raw_layer_stride() + (size_t)slot * dsa::kRawRing * (2 * dsa::kIdxDim);
+    CUDA_CHECK(cudaMemcpyAsync(dst, p, r_one, cudaMemcpyHostToDevice, st));
+    p += r_one;
+  }
+}
+
+void Model::copy_slot_state(int dst_slot, int src_slot, cudaStream_t st) {
+  if (dst_slot == src_slot) return;
+  const size_t s_one = (size_t)kda::kHeads * kda::kDim * kda::kDim * sizeof(float);
+  const size_t c_one = (size_t)3 * kda::kHist * kda::kRankCh * sizeof(float);
+  const size_t r_one = (size_t)dsa::kRawRing * (2 * dsa::kIdxDim) * sizeof(float);
+  for (int i = 0; i < kda::kLayers; ++i) {
+    CUDA_CHECK(cudaMemcpyAsync(
+        kda_st_.S + (size_t)i * kda_st_.s_layer_stride() + (size_t)dst_slot * kda::kHeads * kda::kDim * kda::kDim,
+        kda_st_.S + (size_t)i * kda_st_.s_layer_stride() + (size_t)src_slot * kda::kHeads * kda::kDim * kda::kDim,
+        s_one, cudaMemcpyDeviceToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(
+        kda_st_.conv + (size_t)i * kda_st_.c_layer_stride() + (size_t)dst_slot * 3 * kda::kHist * kda::kRankCh,
+        kda_st_.conv + (size_t)i * kda_st_.c_layer_stride() + (size_t)src_slot * 3 * kda::kHist * kda::kRankCh,
+        c_one, cudaMemcpyDeviceToDevice, st));
+  }
+  for (int i = 0; i < dsa::kLayers; ++i) {
+    CUDA_CHECK(cudaMemcpyAsync(
+        dsa_pool_.raw_ring + (size_t)i * dsa_pool_.raw_layer_stride() + (size_t)dst_slot * dsa::kRawRing * (2 * dsa::kIdxDim),
+        dsa_pool_.raw_ring + (size_t)i * dsa_pool_.raw_layer_stride() + (size_t)src_slot * dsa::kRawRing * (2 * dsa::kIdxDim),
+        r_one, cudaMemcpyDeviceToDevice, st));
+  }
 }
 
 void Model::prefill(const int32_t* h_tokens, int T, int pos0, int slot,
@@ -384,19 +504,12 @@ void Model::prefill(const int32_t* h_tokens, int T, int pos0, int slot,
   const int tail_start = T - tail_n;
   if (out_tail_n) *out_tail_n = tail_n;
 
-  std::vector<int> h_pos(chunk), h_sl(chunk, slot);
   for (int off = 0; off < T; off += chunk) {
     const int n = std::min(chunk, T - off);
-    std::iota(h_pos.begin(), h_pos.begin() + n, pos0 + off);
-    CUDA_CHECK(cudaMemcpyAsync(d_tok_buf_, h_tokens + off, n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(d_pos_buf_, h_pos.data(), n * sizeof(int), cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(d_slot_buf_, h_sl.data(), n * sizeof(int), cudaMemcpyHostToDevice, st));
-
-    mhc::embed_broadcast(embed_tokens_, d_tok_buf_, n, mhc_st_.streams, st);
     const bool is_last = (off + n >= T);
     const bool need_taps = (tail_n > 0) && (off + n > tail_start);
-    run_layers(n, d_pos_buf_, d_slot_buf_, true, slot, pos0 + off + n, need_taps ? d_pf_taps_ : nullptr, st, nullptr);
-
+    prefill_chunk(h_tokens + off, n, pos0 + off, slot, nullptr, 0, is_last, sp, d_out_buf_, st,
+                  need_taps ? d_pf_taps_ : nullptr);
     if (need_taps) {
       const int c0 = std::max(0, tail_start - off);
       const int cnt = n - c0;
@@ -407,11 +520,7 @@ void Model::prefill(const int32_t* h_tokens, int T, int pos0, int slot,
           (size_t)cnt * 5 * kH * sizeof(__nv_bfloat16),
           cudaMemcpyDeviceToDevice, st));
     }
-
     if (is_last) {
-      mhc::final_collapse_norm(mhc_st_.streams + (size_t)(n - 1) * mhc::kFlat, final_norm_, 1, d_final_in_, st);
-      kda::linear_mat(lm_head_, d_final_in_, 1, d_logits_, kVocabPart, st);
-      sample_distributed(ch_, d_logits_, 1, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_out_buf_, st);
       CUDA_CHECK(cudaMemcpyAsync(h_next_tok, d_out_buf_, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
       CUDA_CHECK(cudaStreamSynchronize(st));
     }

@@ -29,7 +29,7 @@ inline constexpr int kTopK = kTopPools * kKPool;  // 2048
 inline constexpr float kIdxScale = 0.015625f;     // 1 / (sqrt(128) * sqrt(32)) = 1/64
 inline constexpr int kPage = 64;                  // tokens per KV page (16 pools per page)
 inline constexpr int kPagePools = kPage / kKPool; // 16
-inline constexpr int kRawRing = 64;               // raw indexer key+gate ring per session
+inline constexpr int kRawRing = 128;              // raw indexer key+gate ring per session (>= max verify M + 4)
 inline constexpr int kPoolTile = 16384;           // 64K tokens per tiled indexer scoring pass
 inline constexpr int kMaxSplits = 8;              // Split-K FlashDecoding max splits (for M <= 16)
 

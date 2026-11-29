@@ -427,11 +427,9 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
 }
 
 __device__ __forceinline__ float gumbel32(uint64_t seed, uint64_t salt, int32_t tok) {
-  uint64_t h = splitmix64(seed ^ (salt * 0x517cc1b727220a95ULL) ^ (uint64_t)(uint32_t)tok);
-  uint32_t m = (uint32_t)(h >> 40);  // 24 bits
-  float u = (float)m * (1.0f / 16777216.0f);
-  float neg_exp = -log1pf(-u);
-  return -logf(fmaxf(neg_exp, 1e-30f));
+  const uint64_t h = splitmix64(seed ^ (salt * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)(uint32_t)tok * 0xd1b54a32d192ed03ULL));
+  const float x = ((float)(uint32_t)(h >> 32) + 0.5f) * 2.3283064365386963e-10f;
+  return -logf(-log1pf(-x));
 }
 
 // Sequential DFlash2 CandidateSelector walk over 7 steps (1 CTA, 256 threads = 16 candidates x 16 threads/cand?

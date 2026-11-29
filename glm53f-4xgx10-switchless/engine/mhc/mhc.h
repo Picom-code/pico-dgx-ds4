@@ -39,6 +39,8 @@ void free_state(State& s);
 void embed_broadcast(const __nv_bfloat16* emb_table, const int32_t* tokens, int M,
                      float* streams, cudaStream_t st);
 void broadcast_rows(const __nv_bfloat16* x, int M, float* streams, cudaStream_t st);
+// Overlay vision embedding rows [n_rows, 4096] BF16 into streams starting at chunk row `dst_row0`.
+void overlay_rows(const __nv_bfloat16* x, int dst_row0, int n_rows, float* streams, cudaStream_t st);
 
 // Compute local partial [M, 28] over stream columns [c0, c1) (c0=0, c1=16384 for single-rank;
 // c0=rank*4096, c1=(rank+1)*4096 for TP=4 followed directly by 28*M float ring all-reduce).

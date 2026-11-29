@@ -760,10 +760,10 @@ void forward_from_qakva(const LayerW& w, KvPool& pool, int layer, Scratch& sc,
     }
   }
 
-  // All-16-heads Tensor-Core FlashMLA (Split-K for small M, 1 CTA/row for prefill)
+  // All-16-heads Tensor-Core FlashMLA (Split-K=4 identically for all M<=16 for lossless batch=solo identity!)
   int n_splits = 1;
   if (M <= 16 && (max_ctx_hint == 0 || max_ctx_hint >= 128)) {
-    n_splits = (M <= 4) ? 8 : 4;
+    n_splits = 4;
   }
   if (n_splits > 1) {
     k_nope_mla_mma<true><<<dim3(n_splits, M), 128, 0, stream>>>(

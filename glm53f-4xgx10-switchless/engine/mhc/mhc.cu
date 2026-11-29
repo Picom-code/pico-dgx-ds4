@@ -372,6 +372,10 @@ void embed_broadcast(const __nv_bfloat16* emb_table, const int32_t* tokens, int 
 void broadcast_rows(const __nv_bfloat16* x, int M, float* streams, cudaStream_t st) {
   k_broadcast_rows<<<dim3(kH / 256, M), 256, 0, st>>>(x, M, streams);
 }
+void overlay_rows(const __nv_bfloat16* x, int dst_row0, int n_rows, float* streams, cudaStream_t st) {
+  if (n_rows <= 0) return;
+  k_broadcast_rows<<<dim3(kH / 256, n_rows), 256, 0, st>>>(x, n_rows, streams + (size_t)dst_row0 * kFlat);
+}
 void pre_partial(const float* streams, int M, const __nv_bfloat16* fn_slice, int c0, int c1,
                  float* partial28, cudaStream_t st) {
   if (c1 - c0 == kH) {
