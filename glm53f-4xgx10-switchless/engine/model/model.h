@@ -161,10 +161,23 @@ class Model {
   const __nv_bfloat16* embed_tokens() const { return embed_tokens_; }
 
  private:
+  struct FwdGraphEntry {
+    int M = 0;
+    int ctx_bucket = 0;
+    bool is_verify = false;
+    const void* tok = nullptr;
+    const void* pos = nullptr;
+    const void* slot = nullptr;
+    const void* taps = nullptr;
+    cudaGraphExec_t exec = nullptr;
+  };
+  void run_forward_graphed(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                           int max_ctx_hint, __nv_bfloat16* d_taps, bool is_verify, cudaStream_t st);
   void run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefill, int pf_slot,
                   int max_ctx_hint, __nv_bfloat16* d_taps, cudaStream_t st, kda::SpecBuf* spec = nullptr);
   void allreduce_f32_any(float* buf, size_t n, cudaStream_t st);
   void allreduce_and_post(float* part_f32, int M, cudaStream_t st);
+  std::vector<FwdGraphEntry> fwd_graphs_;
 
   glw::RankWeights rw_;
   comm::DevChannel ch_{};

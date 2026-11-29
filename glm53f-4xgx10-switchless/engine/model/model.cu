@@ -169,6 +169,10 @@ void Model::init(const std::string& glw_path, const comm::DevChannel& ch, const 
 }
 
 void Model::destroy() {
+  for (auto& g : fwd_graphs_) {
+    if (g.exec) cudaGraphExecDestroy(g.exec);
+  }
+  fwd_graphs_.clear();
   mhc::free_state(mhc_st_);
   kda::free_state(kda_st_);
   kda::free_scratch(kda_sc_);
@@ -354,33 +358,81 @@ StepProfile Model::profile_step(const int32_t* d_tokens, const int* d_pos, const
   return pf;
 }
 
+static int graph_ctx_bucket(int h) {
+  if (h <= 0) return 0;
+  if (h < 128) return 127;
+  if (h <= 2048) return 2048;
+  if (h <= 16384) return 16384;
+  if (h <= 65536) return 65536;
+  if (h <= 262144) return 262144;
+  return 1048576;
+}
+
+void Model::run_forward_graphed(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
+                                int max_ctx_hint, __nv_bfloat16* d_taps, bool is_verify, cudaStream_t st) {
+  static const bool no_graph = (std::getenv("GLM53F_NO_GRAPH") && std::getenv("GLM53F_NO_GRAPH")[0] == '1');
+  kda::SpecBuf* spec = is_verify ? &kda_spec_ : nullptr;
+  if (no_graph || st == nullptr || M <= 0 || M > kMaxRows) {
+    mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
+    run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, spec);
+    mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
+    kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+    return;
+  }
+  const int cb = graph_ctx_bucket(max_ctx_hint);
+  for (const auto& g : fwd_graphs_) {
+    if (g.M == M && g.ctx_bucket == cb && g.is_verify == is_verify &&
+        g.tok == d_tokens && g.pos == d_pos && g.slot == d_slot && g.taps == d_taps) {
+      CUDA_CHECK(cudaGraphLaunch(g.exec, st));
+      return;
+    }
+  }
+  // Keep graph cache bounded (max 32 graphs)
+  if (fwd_graphs_.size() >= 32) {
+    cudaGraphExecDestroy(fwd_graphs_.front().exec);
+    fwd_graphs_.erase(fwd_graphs_.begin());
+  }
+  cudaGraph_t graph = nullptr;
+  CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+  mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
+  run_layers(M, d_pos, d_slot, false, 0, cb, d_taps, st, spec);
+  mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
+  kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+  CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+  cudaGraphExec_t exec = nullptr;
+  CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  CUDA_CHECK(cudaGraphDestroy(graph));
+  FwdGraphEntry e;
+  e.M = M;
+  e.ctx_bucket = cb;
+  e.is_verify = is_verify;
+  e.tok = d_tokens;
+  e.pos = d_pos;
+  e.slot = d_slot;
+  e.taps = d_taps;
+  e.exec = exec;
+  fwd_graphs_.push_back(e);
+  CUDA_CHECK(cudaGraphLaunch(exec, st));
+}
+
 void Model::step(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
                  const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
                  int max_ctx_hint, __nv_bfloat16* d_taps) {
-  mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
-  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, nullptr);
-  mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
-  kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+  run_forward_graphed(d_tokens, d_pos, d_slot, M, max_ctx_hint, d_taps, false, st);
   sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_out_toks, st);
 }
 
 void Model::step_batch(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
                        const Sampling* d_rows_sp, bool any_top_p, int32_t* d_out_toks, cudaStream_t st,
                        int max_ctx_hint, __nv_bfloat16* d_taps) {
-  mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
-  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, nullptr);
-  mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
-  kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+  run_forward_graphed(d_tokens, d_pos, d_slot, M, max_ctx_hint, d_taps, false, st);
   sample_distributed_rows(ch_, d_logits_, M, ch_.rank, d_rows_sp, any_top_p, d_pick_loc_, d_pick_all_, d_topp_ws_, d_out_toks, st);
 }
 
 void Model::step_verify(const int32_t* d_tokens, const int* d_pos, const int* d_slot, int M,
                         const Sampling& sp, int32_t* d_out_toks, cudaStream_t st,
                         int max_ctx_hint, __nv_bfloat16* d_taps) {
-  mhc::embed_broadcast(embed_tokens_, d_tokens, M, mhc_st_.streams, st);
-  run_layers(M, d_pos, d_slot, false, 0, max_ctx_hint, d_taps, st, &kda_spec_);
-  mhc::final_collapse_norm(mhc_st_.streams, final_norm_, M, d_final_in_, st);
-  kda::linear_mat(lm_head_, d_final_in_, M, d_logits_, kVocabPart, st);
+  run_forward_graphed(d_tokens, d_pos, d_slot, M, max_ctx_hint, d_taps, true, st);
   sample_distributed(ch_, d_logits_, M, ch_.rank, sp, d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_out_toks, st);
 }
 

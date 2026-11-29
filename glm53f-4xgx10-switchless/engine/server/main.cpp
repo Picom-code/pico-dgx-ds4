@@ -1240,9 +1240,8 @@ int main(int argc, char** argv) {
         }
       }
 
-      // DFlash2 speculative step (works for BOTH T==0 and T>0 via coupled 32-bit Gumbel-max!)
+      // DFlash2 speculative step (exact for T==0, T>0, and top_p<1 via coupled 32-bit Gumbel-max!)
       if (!did_spec && use_dflash2 && s.dflash_valid && can_emit >= 2 &&
-          (s.sub.temperature == 0.f || s.sub.top_p >= 0.9999f) &&
           ensure_pages(s, s.pos + dflash2::kBlockSize + 2)) {
         dflash2::SampleCfg dsc;
         dsc.temperature = s.sub.temperature;
