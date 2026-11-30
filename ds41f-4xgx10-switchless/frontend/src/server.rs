@@ -1,4 +1,5 @@
-//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health.
+//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health; and
+//! the Anthropic Messages API (/v1/messages, /v1/messages/count_tokens) on the same pipeline (anthropic.rs).
 //!
 //! Requests are rendered with the publisher's chat encoding the way the kit's SGLang does it (tools
 //! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
@@ -77,6 +78,8 @@ pub struct App {
     pub gate: Arc<Gate>,
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
+    /// Anthropic route: the arguments of the tool calls answered, as the model wrote them (anthropic.rs)
+    pub tool_memory: crate::anthropic::ToolMemory,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
@@ -87,7 +90,7 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        Arc::new(App { cfg, tok, engine, gate, image_rows, tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20), sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -108,7 +111,7 @@ impl App {
         }
     }
 
-    fn random_hex(&self, n: usize) -> String {
+    pub(crate) fn random_hex(&self, n: usize) -> String {
         // splitmix64 over time and a counter: ids only need to be unique
         let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
             ^ self.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E3779B97F4A7C15);
@@ -128,7 +131,12 @@ impl App {
 
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    let routes = Router::new().route("/health", get(health)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
+    let routes = Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(crate::anthropic::messages))
+        .route("/v1/messages/count_tokens", post(crate::anthropic::count_tokens));
     body_limit(routes, max_body).with_state(app)
 }
 
@@ -142,19 +150,63 @@ fn now_secs() -> u64 {
 }
 
 fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
-    ApiError(status, kind.to_string(), msg.into()).response()
+    ApiError::new(status, kind, msg).response()
 }
 
-/// A request's failure: its status, error type and message. The answer, or once a stream has started
-/// (a stream that waited at the gate), its error event.
-struct ApiError(StatusCode, String, String);
+/// The API a request came in through, which its answer and its errors are written in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Flavor {
+    OpenAi,
+    Anthropic,
+}
+
+/// A request's failure: its status, error type and message, and for a refusal that may pass later
+/// the Retry-After. The answer, or once a stream has started (a stream that waited at the gate), its
+/// error event.
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) kind: String,
+    pub(crate) message: String,
+    pub(crate) retry_after: Option<u64>,
+}
 
 impl ApiError {
-    fn json(&self) -> Value {
-        json!({"error": {"message": self.2, "type": self.1, "param": null, "code": self.0.as_u16()}})
+    pub(crate) fn new(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
+        ApiError { status, kind: kind.to_string(), message: message.into(), retry_after: None }
+    }
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+    }
+    pub(crate) fn json(&self) -> Value {
+        json!({"error": {"message": self.message, "type": self.kind, "param": null, "code": self.status.as_u16()}})
+    }
+    /// The Anthropic error body: its error types follow the status, as Anthropic's own do.
+    pub(crate) fn anthropic_json(&self) -> Value {
+        let kind = match self.status.as_u16() {
+            400 => "invalid_request_error",
+            401 => "authentication_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            413 => "request_too_large",
+            429 => "rate_limit_error",
+            503 | 529 => "overloaded_error",
+            _ => "api_error",
+        };
+        json!({"type": "error", "error": {"type": kind, "message": self.message}})
+    }
+    pub(crate) fn response_as(&self, flavor: Flavor) -> Response {
+        let body = match flavor {
+            Flavor::OpenAi => self.json(),
+            Flavor::Anthropic => self.anthropic_json(),
+        };
+        let mut resp = (self.status, [("content-type", "application/json")], body.to_string()).into_response();
+        if let Some(s) = self.retry_after {
+            resp.headers_mut().insert("retry-after", s.into());
+        }
+        resp
     }
     fn response(&self) -> Response {
-        (self.0, [("content-type", "application/json")], self.json().to_string()).into_response()
+        self.response_as(Flavor::OpenAi)
     }
 }
 
@@ -164,7 +216,7 @@ fn refused(r: Refused) -> ApiError {
         Refused::Held(t) => format!("the engine has been down for the {} s this request waited (the ring is lent to a development job, or the engine restarts); try again later", t.as_secs()),
         Refused::Closing => "the server is shutting down".into(),
     };
-    ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg)
+    ApiError { retry_after: Some(RETRY_AFTER_S), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg) }
 }
 
 /// What a request refused for the image rows in flight is told to wait before it tries again: image
@@ -186,7 +238,13 @@ const IMAGE_RETRY_AFTER_S: u64 = 5;
 /// ones ahead of it take, and that queue would need a bound and a time limit of its own; the clients'
 /// SDKs retry a 429 after Retry-After by themselves. A text request has no images and is never
 /// counted, delayed or refused here.
+#[cfg(test)]
 pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), Response> {
+    hold_image_rows_or(cfg, budget, p).map_err(|e| e.response())
+}
+
+/// hold_image_rows, its refusal still to be written in the request's API.
+pub(crate) fn hold_image_rows_or(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), ApiError> {
     if p.images.is_empty() {
         return Ok(());
     }
@@ -203,35 +261,35 @@ pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::Ro
                 budget.max(),
                 p.images.len()
             );
-            let mut resp = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg);
-            resp.headers_mut().insert("retry-after", IMAGE_RETRY_AFTER_S.into());
-            Err(resp)
+            Err(ApiError { retry_after: Some(IMAGE_RETRY_AFTER_S), ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg) })
         }
     }
 }
 
 /// A stream that waits for the engine carries an SSE comment this often, so that a client's idle
 /// timeout sees bytes (and so does a long prefill's wait for its first token).
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 fn bad_request(msg: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
 }
 
-fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Response> {
+/// The key in `Authorization: Bearer` (OpenAI clients, and Anthropic ones given an auth token) or in
+/// `x-api-key` (Anthropic clients given an API key); either one that matches will do.
+pub(crate) fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(key) = &app.cfg.api_key else { return Ok(()) };
-    let got = headers
+    let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .map(str::trim)
-        .unwrap_or("");
+        .map(str::trim);
+    let x_api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::trim);
     // constant-time comparison
-    let ok = got.len() == key.len() && got.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-    if ok {
+    let matches = |got: &str| got.len() == key.len() && got.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if [bearer, x_api_key].into_iter().flatten().any(matches) {
         Ok(())
     } else {
-        Err(error(StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key"))
+        Err(ApiError::new(StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key"))
     }
 }
 
@@ -247,13 +305,18 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_auth(&app, &headers) {
-        return r;
+    if let Err(e) = check_auth(&app, &headers) {
+        return e.response();
     }
     let max_len = app.engine.info().map(|i| i.max_context);
+    // OpenAI's list, with the fields of Anthropic's beside them (type, display_name, created_at; has_more,
+    // first_id, last_id), so that either kind of client reads it
+    let name = &app.cfg.model_name;
     let body = json!({"object": "list", "data": [{
-        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len}]});
+        "id": name, "object": "model", "created": 0, "owned_by": "dsgb10",
+        "root": name, "max_model_len": max_len,
+        "type": "model", "display_name": name, "created_at": "1970-01-01T00:00:00Z"}],
+        "has_more": false, "first_id": name, "last_id": name});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -613,7 +676,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
 // ------------------------------------------------------------------ generation
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Finish {
+pub(crate) enum Finish {
     Stop,
     Length,
     ToolCalls,
@@ -629,11 +692,18 @@ impl Finish {
     }
 }
 
-struct Usage {
-    prompt: usize,
-    cached: u32,
-    completion: usize,
-    reasoning: usize,
+pub(crate) struct Usage {
+    pub(crate) prompt: usize,
+    pub(crate) cached: u32,
+    pub(crate) completion: usize,
+    pub(crate) reasoning: usize,
+}
+
+/// How a generation ended: why, what it took, and the stop string that ended it, if one did.
+pub(crate) struct End {
+    pub(crate) finish: Finish,
+    pub(crate) usage: Usage,
+    pub(crate) stop_sequence: Option<String>,
 }
 
 impl Usage {
@@ -646,14 +716,14 @@ impl Usage {
 }
 
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
-struct Gen {
+pub(crate) struct Gen {
     app: Arc<App>,
     /// counts the request in flight at the gate until it ends (or its client goes away)
     _pass: Pass,
     req_id: u64,
     session_id: u64,
     prompt_text: String,
-    prompt_ids: Vec<u32>,
+    pub(crate) prompt_ids: Vec<u32>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -674,7 +744,7 @@ struct Gen {
 impl Gen {
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
-    async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<(Finish, Usage), String>> {
+    async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, String>> {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
@@ -773,7 +843,8 @@ impl Gen {
                         ttft,
                         if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 }
                     );
-                    return Some(Ok((finish, usage)));
+                    let stop_sequence = if finish == Finish::Stop { self.stopper.matched().map(str::to_string) } else { None };
+                    return Some(Ok(End { finish, usage, stop_sequence }));
                 }
             }
         }
@@ -807,8 +878,8 @@ impl Drop for Gen {
     }
 }
 
-async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
-    let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
+pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
+    let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
@@ -837,7 +908,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             (plan, released, pred)
         })
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
     for s in released {
         app.engine.release(s);
@@ -845,9 +916,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         app.sessions.lock().unwrap().abandon(plan.session_id);
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "invalid_request_error".into(),
+            "invalid_request_error",
             format!("the prompt is {} tokens; the context window is {ctx}", plan.ids.len()),
         ));
     }
@@ -911,20 +982,20 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
 /// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
 /// never sees, so text requests' prefix reuse is untouched.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
-    let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
+    let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
     };
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
     let enc = crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
+        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) }
     })?;
     let ids = {
         let (app2, text) = (app.clone(), p.prompt.clone());
         tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
             .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
     let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
@@ -959,7 +1030,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e))?;
+    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e))?;
     eprintln!(
         "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept)",
         ids.len()
@@ -987,48 +1058,71 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     })
 }
 
-async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = check_auth(&app, &headers) {
-        return r;
+/// A request that may be answered: its prompt, the record --dump-dir keeps of it, and its pass at the
+/// gate (none for a stream that waits there: it starts at once and waits inside).
+pub(crate) struct Admitted {
+    pub(crate) p: Prepared,
+    pub(crate) req: Value,
+    pub(crate) pass: Option<Pass>,
+}
+
+/// What every generating route does with an OpenAI-shaped request before it answers: video expanded,
+/// the prompt rendered, the image budget held, and the gate. `record` is what --dump-dir writes as the
+/// request (the client's own body when the route translated it), by default `req` itself.
+pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>) -> Result<Admitted, ApiError> {
+    if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
+        return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
-    let mut req: Value = match serde_json::from_slice(&body) {
+    let mut p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
+    hold_image_rows_or(&app.cfg, &app.image_rows, &mut p)?;
+    // The parsed request is only read again by --dump-dir's record.
+    let req = if app.cfg.dump_dir.is_some() { record.unwrap_or(req) } else { Value::Null };
+    // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
+    // stream that has to wait starts at once and carries comments meanwhile, so that its client's
+    // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
+    // 503 and Retry-After.
+    if p.stream && !app.gate.open(app.engine.info().is_some()) {
+        return Ok(Admitted { p, req, pass: None });
+    }
+    let pass = app.gate.enter(&app.engine).await.map_err(refused)?;
+    Ok(Admitted { p, req, pass: Some(pass) })
+}
+
+/// A non-streamed answer: everything the model said, and how it ended.
+pub(crate) async fn collect(gen: &mut Gen) -> Result<(Vec<Delta>, End), ApiError> {
+    let mut all = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        let end = gen.next(&mut out).await;
+        all.append(&mut out);
+        match end {
+            None => continue,
+            Some(Ok(end)) => return Ok((all, end)),
+            Some(Err(e)) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e)),
+        }
+    }
+}
+
+async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = check_auth(&app, &headers) {
+        return e.response();
+    }
+    let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON: {e}")),
     };
     // A request with inline images is megabytes: each copy is freed when its last reader is done,
     // rather than held until the answer ends. The body's bytes are not needed once parsed.
     drop(body);
-    if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
-        return if e.starts_with("cannot read") { bad_request(e) } else { error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) };
-    }
-    let mut p = match prepare(&app.cfg, &req) {
-        Ok(p) => p,
-        Err(e) => return bad_request(e),
-    };
-    if let Err(refusal) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
-        return refusal;
-    }
-    // The parsed request is only read again by --dump-dir's record.
-    let req = if app.cfg.dump_dir.is_some() { req } else { Value::Null };
-    // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
-    // stream that has to wait starts at once and carries comments meanwhile, so that its client's
-    // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
-    // 503 and Retry-After.
-    if p.stream && !app.gate.open(app.engine.info().is_some()) {
-        return stream(app, p, req, None);
-    }
-    let pass = match app.gate.enter(&app.engine).await {
-        Ok(pass) => pass,
-        Err(r) => {
-            let mut resp = refused(r).response();
-            resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());
-            return resp;
-        }
+    let Admitted { p, req, pass } = match admit(&app, req, None).await {
+        Ok(a) => a,
+        Err(e) => return e.response(),
     };
     if p.stream {
-        return stream(app, p, req, Some(pass));
+        let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
+        return stream(app, p, req, pass, wire);
     }
-    let mut gen = match start(&app, &p, pass).await {
+    let mut gen = match start(&app, &p, pass.expect("a request that is not a stream has passed the gate")).await {
         Ok(g) => g,
         Err(e) => return e.response(),
     };
@@ -1037,23 +1131,18 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let created = now_secs();
     let model = app.cfg.model_name.clone();
     // non-streaming
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
-    let mut out = Vec::new();
-    let (finish, usage) = loop {
-        let end = gen.next(&mut out).await;
-        for d in out.drain(..) {
-            match d {
-                Delta::Reasoning(s) => reasoning.push_str(&s),
-                Delta::Content(s) => content.push_str(&s),
-                Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
-            }
-        }
-        match end {
-            None => continue,
-            Some(Ok(x)) => break x,
-            Some(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
-        }
+    let (deltas, End { finish, usage, .. }) = match collect(&mut gen).await {
+        Ok(x) => x,
+        Err(e) => return e.response(),
     };
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+    for d in deltas {
+        match d {
+            Delta::Reasoning(s) => reasoning.push_str(&s),
+            Delta::Content(s) => content.push_str(&s),
+            Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
+        }
+    }
     let mut message = json!({"role": "assistant",
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
     if p.mode == ThinkingMode::Thinking {
@@ -1069,7 +1158,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
 }
 
 /// The request's record, with --dump-dir.
-fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
+pub(crate) fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     if let Some(dir) = &app.cfg.dump_dir {
         let rec = json!({"request": req, "prompt": p.prompt, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
         if let Err(e) = std::fs::write(dir.join(format!("{:06}.json", gen.req_id)), rec.to_string()) {
@@ -1078,19 +1167,85 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     }
 }
 
-/// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
-/// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
-/// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
-fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
-    let (tx, rx) = mpsc::channel::<Event>(256);
-    tokio::spawn(async move {
-        let last = |e: ApiError| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(Event::default().data(e.json().to_string())).await;
-                let _ = tx.send(Event::default().data("[DONE]")).await;
+/// How a stream is written in one API: its first events once the request is on the engine, the events
+/// for what the model says, its last events, and its error.
+pub(crate) trait Wire: Send + 'static {
+    /// The request is on the engine, with a prompt of `prompt_tokens`.
+    fn start(&mut self, prompt_tokens: usize) -> Vec<Event>;
+    fn delta(&mut self, d: Delta) -> Vec<Event>;
+    /// The last events of an answer.
+    fn finish(&mut self, end: &End) -> Vec<Event>;
+    /// The last events of a stream that failed, before or after it started.
+    fn error(&mut self, e: &ApiError) -> Vec<Event>;
+    /// What a stream sends when nothing else has been sent for KEEP_ALIVE.
+    fn keep_alive(&self) -> KeepAlive {
+        KeepAlive::new().interval(KEEP_ALIVE)
+    }
+}
+
+/// OpenAI's chat.completion.chunk stream, ended by `[DONE]`.
+struct OpenAiWire {
+    app: Arc<App>,
+    id: String,
+    created: u64,
+    include_usage: bool,
+}
+
+impl OpenAiWire {
+    fn chunk(&self, delta: Value, finish: Option<&str>) -> Event {
+        let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.app.cfg.model_name,
+                       "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]});
+        Event::default().data(v.to_string())
+    }
+}
+
+impl Wire for OpenAiWire {
+    fn start(&mut self, _prompt_tokens: usize) -> Vec<Event> {
+        vec![self.chunk(json!({"role": "assistant", "content": ""}), None)]
+    }
+    fn delta(&mut self, d: Delta) -> Vec<Event> {
+        let delta = match d {
+            Delta::Reasoning(s) => json!({"reasoning_content": s}),
+            Delta::Content(s) => json!({"content": s}),
+            Delta::ToolCall(i, name, args) => {
+                json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, args)]})
             }
         };
+        vec![self.chunk(delta, None)]
+    }
+    fn finish(&mut self, end: &End) -> Vec<Event> {
+        let mut events = vec![self.chunk(json!({}), Some(end.finish.as_str()))];
+        if self.include_usage {
+            let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
+                           "model": self.app.cfg.model_name, "choices": [], "usage": end.usage.json()});
+            events.push(Event::default().data(v.to_string()));
+        }
+        events.push(Event::default().data("[DONE]"));
+        events
+    }
+    fn error(&mut self, e: &ApiError) -> Vec<Event> {
+        vec![Event::default().data(e.json().to_string()), Event::default().data("[DONE]")]
+    }
+}
+
+/// Send events in order; false once the client has gone.
+async fn send_all(tx: &mpsc::Sender<Event>, events: Vec<Event>) -> bool {
+    for e in events {
+        if tx.send(e).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A streamed answer, written by `wire`. Without a pass it waits at the gate first: the stream starts
+/// at once with a comment saying why, and a refusal (the hold limit, a shutdown) is its error event.
+/// Any stream gets the wire's keep-alive after KEEP_ALIVE without an event (waiting at the gate, or
+/// for a long prefill).
+pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, mut wire: W) -> Response {
+    let keep_alive = wire.keep_alive();
+    let (tx, rx) = mpsc::channel::<Event>(256);
+    tokio::spawn(async move {
         let pass = match pass {
             Some(pass) => pass,
             None => {
@@ -1102,7 +1257,10 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 tokio::select! {
                     r = app.gate.enter(&app.engine) => match r {
                         Ok(pass) => pass,
-                        Err(r) => return last(refused(r)).await,
+                        Err(r) => {
+                            send_all(&tx, wire.error(&refused(r))).await;
+                            return;
+                        }
                     },
                     _ = tx.closed() => return, // the client went away: counted out at the gate
                 }
@@ -1110,57 +1268,39 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         };
         let mut gen = match start(&app, &p, pass).await {
             Ok(g) => g,
-            Err(e) => return last(e).await,
+            Err(e) => {
+                send_all(&tx, wire.error(&e)).await;
+                return;
+            }
         };
         dump(&app, &req, &p, &gen);
-        let id = format!("chatcmpl-{}", app.random_hex(24));
-        let created = now_secs();
-        let model = app.cfg.model_name.clone();
-        let chunk = |delta: Value, finish: Option<&str>| {
-            json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                   "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]})
-        };
-        let send = |v: Value| tx.send(Event::default().data(v.to_string()));
-        if send(chunk(json!({"role": "assistant", "content": ""}), None)).await.is_err() {
+        if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
         }
         let mut out = Vec::new();
         loop {
             let end = gen.next(&mut out).await;
             for d in out.drain(..) {
-                let delta = match d {
-                    Delta::Reasoning(s) => json!({"reasoning_content": s}),
-                    Delta::Content(s) => json!({"content": s}),
-                    Delta::ToolCall(i, name, args) => {
-                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
-                    }
-                };
-                if send(chunk(delta, None)).await.is_err() {
+                if !send_all(&tx, wire.delta(d)).await {
                     return; // client gone; dropping gen cancels the request
                 }
             }
             match end {
                 None => continue,
-                Some(Ok((finish, usage))) => {
-                    let _ = send(chunk(json!({}), Some(finish.as_str()))).await;
-                    if p.include_usage {
-                        let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
-                                            "model": model, "choices": [], "usage": usage.json()}))
-                        .await;
-                    }
+                Some(Ok(end)) => {
+                    send_all(&tx, wire.finish(&end)).await;
                     break;
                 }
                 Some(Err(e)) => {
-                    let _ = send(json!({"error": {"message": e, "type": "server_error", "param": null, "code": 500}})).await;
+                    send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
                     break;
                 }
             }
         }
-        let _ = tx.send(Event::default().data("[DONE]")).await;
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response()
+    Sse::new(stream).keep_alive(keep_alive).into_response()
 }
 
 #[cfg(test)]

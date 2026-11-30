@@ -7,7 +7,7 @@ const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8
 fn usage() -> ! {
     eprintln!(
         "usage:
-  dsfront serve [options]                             the OpenAI-compatible server
+  dsfront serve [options]                             the OpenAI- and Anthropic-compatible server
       --listen ADDR             127.0.0.1:18890; repeat it for more (loopback or specific addresses;
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
@@ -192,7 +192,9 @@ fn serve(args: &[String]) {
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
+            // with the peer's address: the Anthropic route keeps a client's remembered tool calls to it
+            let service = routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, service).with_graceful_shutdown(shutdown)));
         }
         while let Some(r) = servers.join_next().await {
             r.expect("server task").expect("server");

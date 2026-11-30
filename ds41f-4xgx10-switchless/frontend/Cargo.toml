@@ -2,7 +2,7 @@
 name = "dsfront"
 version = "0.1.0"
 edition = "2021"
-description = "OpenAI-compatible front-end for the dsgb10 DeepSeek-V4.1-Flash engine: tokeniser, chat encoding, HTTP server"
+description = "OpenAI- and Anthropic-compatible front-end for the dsgb10 DeepSeek-V4.1-Flash engine: tokeniser, chat encoding, HTTP server"
 publish = false
 
 [lib]

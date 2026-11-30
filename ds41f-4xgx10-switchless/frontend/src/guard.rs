@@ -5,11 +5,13 @@
 pub struct StopMatcher {
     stops: Vec<String>,
     buf: String,
+    /// the stop string that ended the text, once one has
+    matched: Option<String>,
 }
 
 impl StopMatcher {
     pub fn new(stops: Vec<String>) -> Self {
-        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new() }
+        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new(), matched: None }
     }
 
     /// Text that can be passed on, and whether a stop string ended it.
@@ -18,8 +20,10 @@ impl StopMatcher {
             return (s.to_string(), false);
         }
         self.buf.push_str(s);
-        if let Some(p) = self.stops.iter().filter_map(|st| self.buf.find(st.as_str())).min() {
+        // the earliest match; of two at the same place, the one listed first
+        if let Some((p, st)) = self.stops.iter().filter_map(|st| self.buf.find(st.as_str()).map(|p| (p, st))).min_by_key(|(p, _)| *p) {
             let out = self.buf[..p].to_string();
+            self.matched = Some(st.clone());
             self.buf.clear();
             return (out, true);
         }
@@ -37,6 +41,11 @@ impl StopMatcher {
         let out = self.buf[..n].to_string();
         self.buf.drain(..n);
         (out, false)
+    }
+
+    /// The stop string that ended the text, if one did (the Anthropic API reports it).
+    pub fn matched(&self) -> Option<&str> {
+        self.matched.as_deref()
     }
 
     /// End of the stream: the held-back tail is ordinary text after all.
@@ -128,8 +137,14 @@ mod tests {
         assert_eq!((b.as_str(), s2), ("STORM", false));
         let (c, s3) = m.push("x\n");
         assert_eq!((c.as_str(), s3), ("x", false));
+        assert_eq!(m.matched(), None);
         let (d, s4) = m.push("\nrest");
         assert_eq!((d.as_str(), s4), ("", true));
+        assert_eq!(m.matched(), Some("\n\n"));
+        // the earliest match is the one reported
+        let mut m = StopMatcher::new(vec!["b".into(), "a".into()]);
+        assert_eq!(m.push("xaby"), ("x".to_string(), true));
+        assert_eq!(m.matched(), Some("a"));
     }
 
     #[test]
