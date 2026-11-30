@@ -83,7 +83,8 @@ def exercise(port, peer, reader, token):
             "prompt_tokens_total", "prompt_tokens_cached_total", "request_prefill_seconds_sum",
             "request_prefill_seconds_count", "time_to_first_token_seconds_count",
             "request_queue_seconds_sum", "request_queue_seconds_count",
-            "request_decode_seconds_sum", "request_decode_seconds_count"))
+            "request_decode_seconds_sum", "request_decode_seconds_count",
+            "request_time_per_output_token_seconds_sum", "request_time_per_output_token_seconds_count"))
 
     generation = "generation_tokens_total"
     # /metrics answers before the frontend has read HELLO_ENGINE; max_context_tokens appears with it
@@ -104,7 +105,7 @@ def exercise(port, peer, reader, token):
         status, body = good.result()
         assert status == 200 and body["usage"]["prompt_tokens"] == prompt, body
         samples = get_samples()
-        assert completed(samples) == (prompt, 2, 0.07, 1, 1, 0.011, 1, 0.023, 1), f"wire prompt, cache and timings: {samples}"
+        assert completed(samples) == (prompt, 2, 0.07, 1, 1, 0.011, 1, 0.023, 1, 0.023, 1), f"wire prompt, cache and timings: {samples}"
         assert samples["context_tokens"] == 0, f"DONE releases the request's context: {samples}"
         assert samples[generation] == 1 and samples["time_to_first_token_seconds_sum"] > 0.07, samples
 
@@ -125,11 +126,11 @@ def exercise(port, peer, reader, token):
 
         clamped = executor.submit(chat, "cache clamp")
         request, length = submit_frame(reader)
-        tokens(request, [token])
-        done(request, 1, length, length + 5, 1, 0)
+        tokens(request, [token] * 3)
+        done(request, 1, length, length + 5, 3, 0)
         assert clamped.result()[0] == 200
         samples = get_samples()
-        assert completed(samples) == (prompt + length, 2 + length, 0.07, 2, 2, 0.022, 2, 0.046, 2), f"cached prefix clamp: {samples}"
+        assert completed(samples) == (prompt + length, 2 + length, 0.07, 2, 2, 0.022, 2, 0.046, 2, 0.046, 4), f"cached prefix clamp, TPOT counts tokens: {samples}"
 
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as client:
         post(client, "abandoned stream", stream=True)

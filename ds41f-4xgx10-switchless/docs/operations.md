@@ -71,6 +71,7 @@ collector already reads the `tensorfold:` series.
 | `request_prefill_seconds_sum`, `_count` | Summary | Prefill time for those requests, reported by the engine in `Done.prefill_us` |
 | `request_queue_seconds_sum`, `_count` | Summary | Engine time between receiving those requests and starting them (`Done.queue_us`): waiting for a slot, or for an earlier turn of the same session |
 | `request_decode_seconds_sum`, `_count` | Summary | Engine time from the first token to the end of those requests (`Done.decode_us`) |
+| `request_time_per_output_token_seconds_sum`, `_count` | Summary | Time per output token, one observation per token the engine sent (`Done.completion_tokens`) spread over the request's decode time: the sum is the decode seconds, the count the tokens |
 | `context_tokens` | Gauge | Prompt plus tokens received so far, summed over the requests in flight; a request leaves it at `DONE` or when its client goes away |
 | `max_context_tokens` | Gauge | The engine's context window from its `HELLO`; absent while the engine is not connected |
 
@@ -80,7 +81,9 @@ Subtract the cached delta from the prompt delta for computed prefill tokens.
 Divide that difference by the engine prefill time delta for prefill tokens
 per second, or divide the cached delta by the prompt delta for the reuse
 fraction. Divide the TTFT sum delta by its count delta for mean TTFT, and the
-queue sum delta by its count delta for the mean engine wait. Leave ratios
+queue sum delta by its count delta for the mean engine wait. Divide the TPOT
+count delta by its sum delta for the per-stream decode rate, weighted by tokens:
+rank 0's own "N tokens in T ms" figure for the requests that finished. Leave ratios
 unavailable when the denominator is zero.
 
 The prefill, queue and decode times are wall-clock per request, as the engine

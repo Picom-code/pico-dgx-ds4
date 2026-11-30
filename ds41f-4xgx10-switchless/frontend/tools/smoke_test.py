@@ -65,6 +65,7 @@ def metrics():
             "# TYPE tensorfold:request_prefill_seconds summary",
             "# TYPE tensorfold:request_queue_seconds summary",
             "# TYPE tensorfold:request_decode_seconds summary",
+            "# TYPE tensorfold:request_time_per_output_token_seconds summary",
             "# TYPE tensorfold:context_tokens gauge",
             "# TYPE tensorfold:max_context_tokens gauge",
         }, f"unexpected Prometheus types: {types}"
@@ -88,6 +89,9 @@ def check_metrics(before, usage, case, *, all_tokens_visible=False):
           and after["request_queue_seconds_sum"] >= 0 and after["request_decode_seconds_sum"] >= 0
           and after["context_tokens"] == 0 and after["max_context_tokens"] > 0,
           f"{case} adds engine queue and decode samples and releases its context")
+    check(delta["request_time_per_output_token_seconds_count"] == delta["generation_tokens_total"]
+          and abs(delta["request_time_per_output_token_seconds_sum"] - delta["request_decode_seconds_sum"]) < 1e-6,
+          f"{case} adds one TPOT observation per decoded token over the engine's decode time")
     generated = delta["generation_tokens_total"]
     visible = usage["completion_tokens"]
     check(generated == visible if all_tokens_visible else generated >= visible,

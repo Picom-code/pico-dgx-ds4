@@ -81,6 +81,8 @@ struct CompletionMetrics {
     queue: Duration,
     /// engine time from the first token to the end (`Done.decode_us`)
     decode: Duration,
+    /// the engine's tokens over that decode time (`Done.completion_tokens`): the TPOT summary's count
+    decode_tokens: u64,
     count: u64,
 }
 
@@ -323,6 +325,9 @@ tensorfold:request_prefill_seconds_count {}\n\
 tensorfold:request_queue_seconds_count {}\n\
 # TYPE tensorfold:request_decode_seconds summary\ntensorfold:request_decode_seconds_sum {}\n\
 tensorfold:request_decode_seconds_count {}\n\
+# TYPE tensorfold:request_time_per_output_token_seconds summary\n\
+tensorfold:request_time_per_output_token_seconds_sum {}\n\
+tensorfold:request_time_per_output_token_seconds_count {}\n\
 # TYPE tensorfold:context_tokens gauge\ntensorfold:context_tokens {context}\n",
         completed.prompt_tokens,
         completed.cached_tokens,
@@ -334,6 +339,11 @@ tensorfold:request_decode_seconds_count {}\n\
         completed.count,
         completed.decode.as_secs_f64(),
         completed.count,
+        // one observation per decoded token, the request's decode time spread over its tokens:
+        // the sum is the decode seconds again, the count the tokens, so Δcount / Δsum is the
+        // token-weighted per-stream decode rate (rank 0's own "N tokens in T ms" figure)
+        completed.decode.as_secs_f64(),
+        completed.decode_tokens,
     );
     // the context window from the engine's HELLO: absent while it is not connected, so a scraper
     // shows no value rather than a zero denominator
@@ -873,6 +883,7 @@ impl Gen {
                         completed.prefill += Duration::from_micros(d.prefill_us);
                         completed.queue += Duration::from_micros(d.queue_us);
                         completed.decode += Duration::from_micros(d.decode_us);
+                        completed.decode_tokens += u64::from(d.completion_tokens);
                         completed.count += 1;
                     }
                     if let Some(dir) = &self.app.cfg.dump_dir {
