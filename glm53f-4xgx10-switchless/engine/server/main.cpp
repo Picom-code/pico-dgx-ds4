@@ -795,7 +795,7 @@ int main(int argc, char** argv) {
   comm::Options cop;
   cop.fleet = fleet;
   cop.rank = rank;
-  cop.cap = 4ull << 20;
+  cop.cap = 16ull << 20;
   cop.port = port;
   comm::Ring ring(cop);
   const comm::DevChannel ch = ring.dev();
@@ -946,15 +946,24 @@ int main(int argc, char** argv) {
     return true;
   };
   auto save_slot_ckpt = [&](Slot& s, int at_pos) {
-    if (at_pos <= 0 || (at_pos % dsa::kPage) != 0) return;
+    if (at_pos <= 0 || (at_pos % dsa::kPage) != 0 || max_ckpts <= 0) return;
+    std::vector<fe::ImageSpan> c_spans;
+    for (const auto& sp : s.hist_spans) if ((int)sp.start < at_pos) c_spans.push_back(sp);
+    const uint64_t h = hash_prefix(s.hist_tokens.data(), at_pos, c_spans);
+    for (auto& existing : ckpts) {
+      if (existing.pos == at_pos && existing.hash == h) {
+        existing.last_used = ++touch_tick;
+        return;
+      }
+    }
     if ((int)ckpts.size() >= max_ckpts) evict_oldest_ckpt();
     if ((int)ckpts.size() >= max_ckpts) return;
     HostCkpt c;
     c.id = next_ckpt_id++;
     c.pos = at_pos;
     c.tokens.assign(s.hist_tokens.begin(), s.hist_tokens.begin() + at_pos);
-    for (const auto& sp : s.hist_spans) if ((int)sp.start < at_pos) c.spans.push_back(sp);
-    c.hash = hash_prefix(c.tokens.data(), at_pos, c.spans);
+    c.spans = std::move(c_spans);
+    c.hash = h;
     const int np = at_pos / dsa::kPage;
     c.pages.assign(s.pages.begin(), s.pages.begin() + np);
     for (int pg : c.pages) pp.incref(pg);
@@ -1139,6 +1148,7 @@ int main(int argc, char** argv) {
                   (double)s.draft_verified / (double)s.draft_steps,
                   (double)s.draft_accepted / (double)s.draft_steps);
     }
+    std::printf("serve: kv %d/%d\n", kv_pages - pp.free_count(), kv_pages);
     std::fflush(stdout);
 
     s.prompt.clear();
@@ -1225,7 +1235,12 @@ int main(int argc, char** argv) {
       Slot& s = sls[pf_slot];
       const int total_p = (int)s.prompt.size();
       const int rem = total_p - s.pf_pos;
-      const int n = std::min(max_chunk, rem);
+      int n = std::min(max_chunk, rem);
+      const int ckpt_pos = (max_ckpts > 0 && total_p >= 256)
+          ? (((total_p - 1) / dsa::kPage) * dsa::kPage) : 0;
+      if (ckpt_pos >= 256 && s.pf_pos < ckpt_pos && s.pf_pos + n > ckpt_pos) {
+        n = ckpt_pos - s.pf_pos;
+      }
       const bool is_last = (s.pf_pos + n >= total_p);
       const bool need_taps = use_dflash2 && (s.pf_pos + n > total_p - dflash2::kWindow);
 
@@ -1273,6 +1288,15 @@ int main(int argc, char** argv) {
       }
       s.pf_pos += n;
       s.pos = s.pf_pos;
+      if (ckpt_pos >= 256 && s.pos == ckpt_pos) {
+        save_slot_ckpt(s, ckpt_pos);
+      }
+      if (!is_last) {
+        std::printf("serve: req %llu prefill_chunk %d (%d/%d) kv %d/%d\n",
+                    (unsigned long long)s.req_id, n, s.pf_pos, total_p,
+                    kv_pages - pp.free_count(), kv_pages);
+        std::fflush(stdout);
+      }
 
       // Save aligned prefix checkpoints at 4K/8K/16K/32K/64K... boundaries during prefill!
       const int ckpt_stride = (s.pos <= 32768) ? 4096 : 16384;

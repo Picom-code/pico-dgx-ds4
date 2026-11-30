@@ -55,7 +55,8 @@ struct LayerW {
 };
 
 struct KvPool {
-  __nv_bfloat16* kv_pages = nullptr;  // [n_layers][n_pages][64][512] BF16
+  uint8_t* kv_pages = nullptr;        // [n_layers][n_pages][64][256] Block-16 FP4 E2M1 (256 B/row)
+  uint8_t* kv_scales = nullptr;       // [n_layers][n_pages][64][32]  Block-16 FP8 E4M3 scales (32 B/row)
   float* idx_pages = nullptr;         // [n_layers][n_pages][16][128] F32 pooled keys
   float* raw_ring = nullptr;          // [n_layers][slots][64][256] F32 (128 raw_k + 128 raw_gate)
   int* page_table = nullptr;          // [slots][max_pages_per_slot] physical page id
@@ -63,7 +64,8 @@ struct KvPool {
   int n_pages = 0;
   int slots = 1;
   int max_pages_per_slot = 0;
-  size_t kv_layer_stride() const { return (size_t)n_pages * kPage * kKvLora; }
+  size_t kv_layer_stride() const { return (size_t)n_pages * kPage * (kKvLora / 2); }
+  size_t kv_scale_layer_stride() const { return (size_t)n_pages * kPage * (kKvLora / 16); }
   size_t idx_layer_stride() const { return (size_t)n_pages * kPagePools * kIdxDim; }
   size_t raw_layer_stride() const { return (size_t)slots * kRawRing * (2 * kIdxDim); }
 };
@@ -96,11 +98,14 @@ void free_scratch(Scratch& s);
 
 void forward(const LayerW& w, KvPool& pool, int layer, Scratch& sc,
              const __nv_bfloat16* x, const int* pos, const int* row_slot, int M,
-             float* y_partial, cudaStream_t stream, int max_ctx_hint = 0);
+             float* y_partial, cudaStream_t stream, int max_ctx_hint = 0,
+             __nv_bfloat16* y_partial_bf16 = nullptr,
+             const uint8_t* x_nib = nullptr, const uint8_t* x_sf = nullptr);
 
 void forward_from_qakva(const LayerW& w, KvPool& pool, int layer, Scratch& sc,
                         const __nv_bfloat16* x, const float* qa_full, const float* kva_full,
                         const int* pos, const int* row_slot, int M,
-                        float* y_partial, cudaStream_t stream, int max_ctx_hint = 0);
+                        float* y_partial, cudaStream_t stream, int max_ctx_hint = 0,
+                        __nv_bfloat16* y_partial_bf16 = nullptr, bool skip_x_idx = false);
 
 }  // namespace dsa

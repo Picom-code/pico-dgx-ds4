@@ -44,6 +44,13 @@ void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat1
 // own quarter (out == in + rank * n / 4 works: each piece is read before its sum is written).
 void reduce_scatter_bulk_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n,
                               cudaStream_t st, int blocks = 16);
+void reduce_scatter_bulk_fp8_128(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n,
+                                 cudaStream_t st, int blocks = 32);
+// Fused MoE FP8-dout8 combine + shared-expert BF16 add + per-128-col FP8 SP reduce-scatter (zero d_part_bf16_ traffic,
+// overlaps MoE combine directly under RDMA wire transfer, deterministic expert-id summation order!).
+void moe_combine_rs_fp8_128(const DevChannel& ch, const uint8_t* dout8, const float* dout_sc,
+                            const int* idx, const int* pos_of, const __nv_bfloat16* ys_bf16,
+                            __nv_bfloat16* out, int M, int M_pad, cudaStream_t st, int blocks = 32);
 void reduce_scatter_bulk_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st,
                              int blocks = 16);
 

@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
   comm::Options cop;
   cop.fleet = fleet;
   cop.rank = rank;
-  cop.cap = 4ull << 20;
+  cop.cap = 16ull << 20;
   cop.port = 18624;
   comm::Ring ring(cop);
   const comm::DevChannel ch = ring.dev();

@@ -84,6 +84,22 @@ void pre_sp_bf16(const __nv_bfloat16* streams_sp, int n_local,
                  const __nv_bfloat16* fn_full, const SublayerW& w,
                  float* partial28, float* pre, float* post, float* comb,
                  __nv_bfloat16* sublayer_in_local, cudaStream_t st);
+void pre_partial_sp_bf16(const __nv_bfloat16* streams_sp, int n_local,
+                         const __nv_bfloat16* fn_full, float* partial28, cudaStream_t st);
+void pre_finish_norm_nvf4_sp_bf16(const float* partial28, const __nv_bfloat16* streams_sp,
+                                  const SublayerW& w, int n_local, int Q,
+                                  float* pre, float* post, float* comb,
+                                  uint8_t* out_nib, uint8_t* out_sf, cudaStream_t st);
+void post_and_pre_partial_sp_bf16(__nv_bfloat16* streams_sp, const float* post, const float* comb,
+                                  const __nv_bfloat16* y_local_bf16, int n_local,
+                                  const __nv_bfloat16* next_fn_full, float* partial28,
+                                  __nv_bfloat16* out_mean_local, int n_taps, int tap_idx, cudaStream_t st);
+// Ultra-fused L2-resident SP boundary: post_update + next partial28 + Sinkhorn + collapse + RMSNorm + NVFP4 quant!
+void boundary_sp_nvf4_bf16(__nv_bfloat16* streams_sp, float* pre, float* post, float* comb,
+                           const __nv_bfloat16* y_local_bf16, int n_local, int Q,
+                           const __nv_bfloat16* next_fn_full, const SublayerW& next_w,
+                           uint8_t* out_nib, uint8_t* out_sf,
+                           __nv_bfloat16* out_mean_local, int n_taps, int tap_idx, cudaStream_t st);
 void post_update_sp_bf16(__nv_bfloat16* streams_sp, const float* post, const float* comb,
                          const __nv_bfloat16* y_local_bf16, int n_local, cudaStream_t st);
 void capture_mean_sp_bf16(const __nv_bfloat16* streams_sp, int n_local,

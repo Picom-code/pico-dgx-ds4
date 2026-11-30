@@ -350,6 +350,16 @@ struct FmtNVFP4 {
     for (int jj = 0; jj < 4; ++jj) r.v[jj] = ldg_stream128(blk + 512 * jj + 16 * lane);
     r.s = ldg_stream64(blk + 2048 + 8 * lane);
   }
+  __device__ static __forceinline__ void load_pol(Raw& r, const uint8_t* blk, int lane, uint64_t pol) {
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+      asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                   : "=r"(r.v[jj].x), "=r"(r.v[jj].y), "=r"(r.v[jj].z), "=r"(r.v[jj].w)
+                   : "l"(blk + 512 * jj + 16 * lane), "l"(pol));
+    }
+    asm volatile("ld.global.nc.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(r.s.x), "=r"(r.s.y) : "l"(blk + 2048 + 8 * lane), "l"(pol));
+  }
   __device__ static __forceinline__ uint32_t w(const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
   __device__ static __forceinline__ void dec(const Raw& r, int jj, int q, uint32_t (&o)[8]) {
     const uint32_t sc = ((jj < 2 ? r.s.x : r.s.y) >> (8 * (2 * (jj & 1) + q))) & 0xFFu;

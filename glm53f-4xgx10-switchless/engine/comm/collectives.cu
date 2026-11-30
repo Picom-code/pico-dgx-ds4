@@ -2,6 +2,8 @@
 #include "comm/collectives.h"
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 namespace comm {
 namespace {
@@ -277,6 +279,236 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChanne
   finish_grid(ch, s0 + npieces - 1);
 }
 
+// Per-128-element FP8 E4M3 bulk reduce-scatter for SP prefill:
+// Packs every 512 BF16 elements (4 blocks of 128) into 528 wire bytes ([512 B E4M3][4 x F32 scales], 16B-aligned),
+// cutting RDMA wire bytes by 1.939x vs BF16 with deterministic rank-order FP32 accumulation!
+constexpr int kFp8RsThreads = 512;  // 16 warps/block
+
+__global__ void __launch_bounds__(kFp8RsThreads) reduce_scatter_bulk_fp8_128_kernel(
+    DevChannel ch, const __nv_bfloat16* __restrict__ in, __nv_bfloat16* __restrict__ out,
+    size_t q_elems, uint32_t piece_units) {
+  const uint64_t s0 = next_seq(ch);
+  const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const uint32_t w_global = blockIdx.x * (kFp8RsThreads >> 5) + warp;
+  const uint32_t w_stride = gridDim.x * (kFp8RsThreads >> 5);
+  const size_t total_units = q_elems / 512;
+  const size_t npieces = (total_units + piece_units - 1) / piece_units;
+  auto len_u = [&](size_t i) -> uint32_t {
+    return (uint32_t)(total_units - i * piece_units < piece_units ? total_units - i * piece_units : piece_units);
+  };
+  auto copy = [&](size_t i, uint64_t s) {
+    const uint32_t pl = len_u(i);
+    const size_t u0 = i * piece_units;
+    uint8_t* sb = send_buf(ch, s);
+    const uint32_t blk_per_k = 4 * pl;
+    const uint32_t tot_blk = kRanks * blk_per_k;
+    for (uint32_t gb_i = w_global; gb_i < tot_blk; gb_i += w_stride) {
+      const int k = (int)(gb_i / blk_per_k);
+      const uint32_t b = gb_i - (uint32_t)k * blk_per_k;
+      const __nv_bfloat16* qin = in + (size_t)k * q_elems;
+      uint8_t* qdst = sb + (size_t)k * pl * 528;
+      const uint32_t unit = b >> 2, sub = b & 3;
+      const size_t gb = (u0 + unit) * 4 + sub;
+      const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(qin + gb * 128) + lane);
+      const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+      const float2 a = __bfloat1622float2(bp[0]), c = __bfloat1622float2(bp[1]);
+      float am = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(c.x), fabsf(c.y)));
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+      const float sc = (am > 0.f) ? (am * (1.0f / 448.0f)) : 1.0f;
+      const float inv = (am > 0.f) ? (448.0f / am) : 0.0f;
+      uint16_t q0, q1;
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q0) : "f"(a.y * inv), "f"(a.x * inv));
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q1) : "f"(c.y * inv), "f"(c.x * inv));
+      uint8_t* dst = qdst + (size_t)unit * 528;
+      reinterpret_cast<uint32_t*>(dst + sub * 128)[lane] = (uint32_t)q0 | ((uint32_t)q1 << 16);
+      if (lane == 0) reinterpret_cast<float*>(dst + 512)[sub] = sc;
+    }
+  };
+  copy(0, s0);
+  post_grid(ch, s0, 4 * len_u(0) * 528, kOpReduceScatter);
+  if (npieces > 1) copy(1, s0 + 1);
+  for (size_t i = 0; i < npieces; ++i) {
+    const uint64_t s = s0 + i;
+    wait_all(ch, s);
+    if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len_u(i + 1) * 528, kOpReduceScatter);
+    TEST_STALL(i, npieces);
+    const uint32_t pl = len_u(i);
+    const size_t u0 = i * piece_units;
+    const size_t qoff = (size_t)ch.rank * pl * 528;
+    for (uint32_t b = w_global; b < 4 * pl; b += w_stride) {
+      const uint32_t unit = b >> 2, sub = b & 3;
+      const size_t gb = (u0 + unit) * 4 + sub;
+      float s0f = 0.f, s1f = 0.f, s2f = 0.f, s3f = 0.f;
+#pragma unroll
+      for (int k = 0; k < kRanks; ++k) {
+        const uint8_t* p = src(ch, s, k) + qoff + (size_t)unit * 528;
+        const float sc0 = (lane == 0) ? __ldcv(reinterpret_cast<const float*>(p + 512) + sub) : 0.f;
+        const float sc = __shfl_sync(0xffffffffu, sc0, 0);
+        const uint32_t q4 = __ldcv(reinterpret_cast<const uint32_t*>(p + sub * 128) + lane);
+        uint32_t h_lo, h_hi;
+        asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(h_lo) : "r"(q4));
+        asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(h_hi) : "r"(q4 >> 16));
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h_lo));
+        const float2 c = __half22float2(*reinterpret_cast<const __half2*>(&h_hi));
+        s0f = fmaf(a.x, sc, s0f);
+        s1f = fmaf(a.y, sc, s1f);
+        s2f = fmaf(c.x, sc, s2f);
+        s3f = fmaf(c.y, sc, s3f);
+      }
+      uint2 pk;
+      reinterpret_cast<__nv_bfloat162*>(&pk)[0] = __floats2bfloat162_rn(s0f, s1f);
+      reinterpret_cast<__nv_bfloat162*>(&pk)[1] = __floats2bfloat162_rn(s2f, s3f);
+      reinterpret_cast<uint2*>(out + gb * 128)[lane] = pk;
+    }
+    if (i + 2 < npieces) {
+      if (i > 0) wait_posted(ch, s + 1);
+      copy(i + 2, s + 2);
+    }
+  }
+  finish_grid(ch, s0 + npieces - 1);
+}
+
+// Fused MoE FP8-dout8 combine + shared-expert BF16 add + per-128-col FP8 SP reduce-scatter!
+// Eliminates d_part_bf16_ write+read (268 MB/L) and overlaps MoE combine directly under RDMA wire transfer!
+__global__ void __launch_bounds__(kFp8RsThreads) moe_combine_rs_fp8_128_kernel(
+    DevChannel ch, const uint8_t* __restrict__ dout8, const float* __restrict__ dout_sc,
+    const int* __restrict__ idx, const int* __restrict__ pos_of,
+    const __nv_bfloat16* __restrict__ ys_bf16, __nv_bfloat16* __restrict__ out,
+    int M, int Q, uint32_t piece_units) {
+  constexpr int kH = 4096, kTopK = 8, kCB = 32;
+  const uint64_t s0 = next_seq(ch);
+  const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const uint32_t w_global = blockIdx.x * (kFp8RsThreads >> 5) + warp;
+  const uint32_t w_stride = gridDim.x * (kFp8RsThreads >> 5);
+  const size_t q_elems = (size_t)Q * kH;
+  const size_t total_units = q_elems / 512;
+  const size_t npieces = (total_units + piece_units - 1) / piece_units;
+  auto len_u = [&](size_t i) -> uint32_t {
+    return (uint32_t)(total_units - i * piece_units < piece_units ? total_units - i * piece_units : piece_units);
+  };
+  auto copy = [&](size_t i, uint64_t s) {
+    const uint32_t pl = len_u(i);
+    const uint32_t pl_rows = pl >> 3;
+    const size_t r0 = (i * piece_units) >> 3;
+    uint8_t* sb = send_buf(ch, s);
+    const uint32_t tot_rows = kRanks * pl_rows;
+    for (uint32_t idx_r = w_global; idx_r < tot_rows; idx_r += w_stride) {
+      const int k = (int)(idx_r / pl_rows);
+      const uint32_t lr = idx_r - (uint32_t)k * pl_rows;
+      uint8_t* qdst = sb + (size_t)k * pl * 528;
+      const int row = k * Q + (int)(r0 + lr);
+      if (row < M) {
+        int ex[kTopK], pos[kTopK];
+#pragma unroll
+        for (int e = 0; e < kTopK; ++e) {
+          ex[e]  = __ldg(idx + (size_t)row * kTopK + e);
+          pos[e] = __ldg(pos_of + (size_t)row * kTopK + e);
+        }
+#pragma unroll
+        for (int ii = 1; ii < kTopK; ++ii)
+#pragma unroll
+          for (int jj = ii; jj > 0; --jj)
+            if (ex[jj] < ex[jj - 1]) {
+              const int te = ex[jj], tp = pos[jj];
+              ex[jj] = ex[jj - 1]; pos[jj] = pos[jj - 1]; ex[jj - 1] = te; pos[jj - 1] = tp;
+            }
+        const __nv_bfloat16* yrow = ys_bf16 ? (ys_bf16 + (size_t)row * kH) : nullptr;
+        for (int u = 0; u < 8; ++u) {
+          uint8_t* dst = qdst + ((size_t)lr * 8 + u) * 528;
+          float4 sc4[kTopK];
+#pragma unroll
+          for (int e = 0; e < kTopK; ++e) {
+            sc4[e] = __ldg(reinterpret_cast<const float4*>(dout_sc + (size_t)pos[e] * kCB) + u);
+          }
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const int cb = u * 4 + sub;
+            float s0f = 0.f, s1f = 0.f, s2f = 0.f, s3f = 0.f;
+#pragma unroll
+            for (int e = 0; e < kTopK; ++e) {
+              const float sc = (sub == 0) ? sc4[e].x : (sub == 1) ? sc4[e].y : (sub == 2) ? sc4[e].z : sc4[e].w;
+              const uint32_t q4 = __ldcs(reinterpret_cast<const uint32_t*>(dout8 + (size_t)pos[e] * kH + cb * 128) + lane);
+              uint32_t h0, h1;
+              asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(h0) : "r"(q4));
+              asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(h1) : "r"(q4 >> 16));
+              const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+              const float2 c = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+              s0f = fmaf(sc, a.x, s0f); s1f = fmaf(sc, a.y, s1f);
+              s2f = fmaf(sc, c.x, s2f); s3f = fmaf(sc, c.y, s3f);
+            }
+            if (yrow != nullptr) {
+              const uint2 yr = reinterpret_cast<const uint2*>(yrow + cb * 128)[lane];
+              const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&yr);
+              const float2 ya = __bfloat1622float2(yp[0]), yc = __bfloat1622float2(yp[1]);
+              s0f += ya.x; s1f += ya.y; s2f += yc.x; s3f += yc.y;
+            }
+            float am = fmaxf(fmaxf(fabsf(s0f), fabsf(s1f)), fmaxf(fabsf(s2f), fabsf(s3f)));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = (am > 0.f) ? (am * (1.0f / 448.0f)) : 1.0f;
+            const float inv = (am > 0.f) ? (448.0f / am) : 0.0f;
+            uint16_t q0, q1;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q0) : "f"(s1f * inv), "f"(s0f * inv));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q1) : "f"(s3f * inv), "f"(s2f * inv));
+            reinterpret_cast<uint32_t*>(dst + sub * 128)[lane] = (uint32_t)q0 | ((uint32_t)q1 << 16);
+            if (lane == 0) reinterpret_cast<float*>(dst + 512)[sub] = sc;
+          }
+        }
+      } else {
+        for (int u = 0; u < 8; ++u) {
+          uint8_t* dst = qdst + ((size_t)lr * 8 + u) * 528;
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            reinterpret_cast<uint32_t*>(dst + sub * 128)[lane] = 0u;
+            if (lane == 0) reinterpret_cast<float*>(dst + 512)[sub] = 1.0f;
+          }
+        }
+      }
+    }
+  };
+  copy(0, s0);
+  post_grid(ch, s0, 4 * len_u(0) * 528, kOpReduceScatter);
+  if (npieces > 1) copy(1, s0 + 1);
+  for (size_t i = 0; i < npieces; ++i) {
+    const uint64_t s = s0 + i;
+    wait_all(ch, s);
+    if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len_u(i + 1) * 528, kOpReduceScatter);
+    TEST_STALL(i, npieces);
+    const uint32_t pl = len_u(i);
+    const size_t u0 = i * piece_units;
+    const size_t qoff = (size_t)ch.rank * pl * 528;
+    for (uint32_t b = w_global; b < 4 * pl; b += w_stride) {
+      const uint32_t unit = b >> 2, sub = b & 3;
+      const size_t gb = (u0 + unit) * 4 + sub;
+      float s0f = 0.f, s1f = 0.f, s2f = 0.f, s3f = 0.f;
+#pragma unroll
+      for (int k = 0; k < kRanks; ++k) {
+        const uint8_t* p = src(ch, s, k) + qoff + (size_t)unit * 528;
+        const float sc0 = (lane == 0) ? __ldcv(reinterpret_cast<const float*>(p + 512) + sub) : 0.f;
+        const float sc = __shfl_sync(0xffffffffu, sc0, 0);
+        const uint32_t q4 = __ldcv(reinterpret_cast<const uint32_t*>(p + sub * 128) + lane);
+        uint32_t h_lo, h_hi;
+        asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(h_lo) : "r"(q4));
+        asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(h_hi) : "r"(q4 >> 16));
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h_lo));
+        const float2 c = __half22float2(*reinterpret_cast<const __half2*>(&h_hi));
+        s0f = fmaf(a.x, sc, s0f); s1f = fmaf(a.y, sc, s1f);
+        s2f = fmaf(c.x, sc, s2f); s3f = fmaf(c.y, sc, s3f);
+      }
+      uint2 pk;
+      reinterpret_cast<__nv_bfloat162*>(&pk)[0] = __floats2bfloat162_rn(s0f, s1f);
+      reinterpret_cast<__nv_bfloat162*>(&pk)[1] = __floats2bfloat162_rn(s2f, s3f);
+      reinterpret_cast<uint2*>(out + gb * 128)[lane] = pk;
+    }
+    if (i + 2 < npieces) {
+      if (i > 0) wait_posted(ch, s + 1);
+      copy(i + 2, s + 2);
+    }
+  }
+  finish_grid(ch, s0 + npieces - 1);
+}
+
 // All-gather of several buffers: per rank they are one stream (the segments one after another),
 // sent in chunks of up to cap bytes, the copies ahead as in reduce_scatter_bulk_kernel.
 struct AgArgs {
@@ -517,6 +749,30 @@ void reduce_scatter_bulk_bf16(const DevChannel& ch, const __nv_bfloat16* in, __n
                               cudaStream_t st, int blocks) {
   if (n * 2 % 64) die("comm: bulk reduce-scatter of %zu bytes (a multiple of 64)", n * 2);
   rs_bulk<true>(ch, in, n / 2, out, n / 2, 1, n / 2, st, blocks);
+}
+
+void reduce_scatter_bulk_fp8_128(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n,
+                                 cudaStream_t st, int blocks) {
+  if ((n % 2048) != 0 || !n) die("comm: fp8_128 reduce-scatter of %zu elems (a multiple of 2048)", n);
+  uint32_t piece_units = (ch.cap / (4u * 528u)) & ~7u;
+  if (piece_units > 3072u) piece_units = 3072u;  // ~6.2 MiB/post -> exact warp balance across 48x16 warps!
+  if (!piece_units) die("comm: channel cap %u too small for fp8_128 reduce-scatter", ch.cap);
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  reduce_scatter_bulk_fp8_128_kernel<<<blocks, kFp8RsThreads, 0, st>>>(ch, in, out, n / 4, piece_units);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_combine_rs_fp8_128(const DevChannel& ch, const uint8_t* dout8, const float* dout_sc,
+                            const int* idx, const int* pos_of, const __nv_bfloat16* ys_bf16,
+                            __nv_bfloat16* out, int M, int M_pad, cudaStream_t st, int blocks) {
+  if ((M_pad % 4) != 0 || M_pad <= 0) die("comm: moe_combine_rs M_pad=%d", M_pad);
+  uint32_t piece_units = (ch.cap / (4u * 528u)) & ~7u;
+  if (piece_units > 3072u) piece_units = 3072u;  // 384 rows/q x 4 = 1536 rows = 2.0 rows/warp across 48x16 warps!
+  if (!piece_units) die("comm: channel cap %u too small for moe_combine_rs", ch.cap);
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  moe_combine_rs_fp8_128_kernel<<<blocks, kFp8RsThreads, 0, st>>>(
+      ch, dout8, dout_sc, idx, pos_of, ys_bf16, out, M, M_pad / 4, piece_units);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void reduce_scatter_bulk_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st, int blocks) {

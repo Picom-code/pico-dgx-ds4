@@ -1,6 +1,8 @@
 #include "model/model.h"
 #include "comm/collectives.h"
 #include "common/check.h"
+#include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <algorithm>
 #include <cstdio>
 #include <numeric>
@@ -180,9 +182,14 @@ void Model::init(const std::string& glw_path, const comm::DevChannel& ch, const 
   CUDA_CHECK(cudaMalloc(&d_streams_sp_,  (size_t)maxQ * mhc::kFlat * sizeof(__nv_bfloat16)));
   CUDA_CHECK(cudaMalloc(&d_sub_in_loc_,  (size_t)maxQ * kH * sizeof(__nv_bfloat16)));
   CUDA_CHECK(cudaMalloc(&d_pf_taps_loc_, (size_t)maxQ * 5 * kH * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_sp_nib_loc_,  (size_t)maxQ * (kH >> 1)));
+  CUDA_CHECK(cudaMalloc(&d_sp_sf_loc_,   (size_t)maxQ * (kH >> 4)));
+  CUDA_CHECK(cudaMalloc(&d_sp_nib_all_,  (size_t)maxR_pad * (kH >> 1)));
+  CUDA_CHECK(cudaMalloc(&d_sp_sf_all_,   (size_t)maxR_pad * (kH >> 4)));
   {
     cudaStream_t init_st = nullptr;
     CUDA_CHECK(cudaStreamCreate(&init_st));
+    kda::prewarm_scratch(maxR, init_st);
     for (int L = 0; L < kLayers; ++L) {
       comm::allgather(ch_, layers_[L].hc_attn.fn,
                       d_mhc_fn_full_ + (size_t)(2 * L + 0) * fn_full_elems,
@@ -229,6 +236,7 @@ void Model::destroy() {
   dsa::free_scratch(dsa_sc_);
   void* ps[] = {d_sub_in_, d_final_in_, d_dense_h_, d_sh_h_, d_part_bf16_, d_pf_taps_,
                 d_mhc_fn_full_, d_streams_sp_, d_sub_in_loc_, d_pf_taps_loc_,
+                d_sp_nib_loc_, d_sp_sf_loc_, d_sp_nib_all_, d_sp_sf_all_,
                 d_part_, d_ys_, d_gate_logits_,
                 d_sh_g_, d_sh_u_, d_logits_, d_route_idx_, d_route_w_, d_moe_dec_ws_, d_moe_pf_ws_,
                 d_pick_loc_, d_pick_all_, d_sp_ws_, d_topp_ws_, d_tok_buf_, d_pos_buf_, d_slot_buf_, d_out_buf_};
@@ -292,56 +300,109 @@ void Model::run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefi
     const int row0 = ch_.rank * Q;
     const int n_local = std::max(0, std::min(M, row0 + Q) - row0);
     const size_t fn_full_elems = (size_t)4 * mhc::kMix * kH;
+    // Initial partial28 for layer 0 attention; every subsequent sublayer fuses post_update + next partial28!
+    mhc::pre_partial_sp_bf16(d_streams_sp_, n_local, d_mhc_fn_full_, mhc_st_.partial, st);
 
-    auto sp_pre = [&](int sub_idx, const mhc::SublayerW& w) {
-      mhc::pre_sp_bf16(d_streams_sp_, n_local, d_mhc_fn_full_ + (size_t)sub_idx * fn_full_elems, w,
-                       mhc_st_.partial, mhc_st_.pre, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, st);
-      comm::allgather(ch_, d_sub_in_loc_, d_sub_in_, (size_t)Q * kH * sizeof(__nv_bfloat16), st);
+    auto sp_pre = [&](const mhc::SublayerW& w, bool need_bf16) {
+      mhc::pre_finish_norm_nvf4_sp_bf16(mhc_st_.partial, d_streams_sp_, w, n_local, Q,
+                                        mhc_st_.pre, mhc_st_.post, mhc_st_.comb,
+                                        d_sp_nib_loc_, d_sp_sf_loc_, st);
+      comm::AgSeg segs[2] = {
+          {d_sp_nib_loc_, d_sp_nib_all_, (size_t)Q * (kH >> 1)},
+          {d_sp_sf_loc_,  d_sp_sf_all_,  (size_t)Q * (kH >> 4)},
+      };
+      comm::allgather_multi(ch_, segs, 2, st, 48);
+      if (need_bf16) {
+        kda::dequant_nvf4_to_bf16(d_sp_nib_all_, d_sp_sf_all_, M, kH, d_sub_in_, st);
+      }
     };
-    auto sp_post = [&]() {
-      cast_f32_to_bf16(d_part_, d_part_bf16_, (size_t)M * kH, st);
+    auto sp_rs_bf16 = [&]() {
       if (M < M_pad) {
         CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0,
                                    (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
       }
-      comm::reduce_scatter_bulk_bf16(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st);
-      mhc::post_update_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local, st);
+      comm::reduce_scatter_bulk_fp8_128(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st, 48);
+    };
+    auto sp_rs_f32 = [&]() {
+      cast_f32_to_bf16(d_part_, d_part_bf16_, (size_t)M * kH, st);
+      sp_rs_bf16();
     };
 
     for (int L = 0; L < kLayers; ++L) {
       const auto& lb = layers_[L];
-      sp_pre(2 * L + 0, lb.hc_attn);
+      const bool kda_nvf4 = (!lb.is_dsa && lb.kda.q.fmt == kda::kDenseNVFP4);
+      const bool dsa_need_bf16 = (lb.is_dsa && lb.dsa.q_a.fmt != kda::kDenseNVFP4);
+      sp_pre(lb.hc_attn, dsa_need_bf16 || (!lb.is_dsa && !kda_nvf4));
       if (!lb.is_dsa) {
-        kda::prefill(lb.kda, kda_st_, lb.sub_idx, pf_slot, kda_sc_, d_sub_in_, M, d_part_, st);
+        if (kda_nvf4) {
+          kda::prefill(lb.kda, kda_st_, lb.sub_idx, pf_slot, kda_sc_, nullptr, M, d_part_, st,
+                       d_sp_nib_all_, d_sp_sf_all_, d_part_bf16_);
+          sp_rs_bf16();
+        } else {
+          kda::prefill(lb.kda, kda_st_, lb.sub_idx, pf_slot, kda_sc_, d_sub_in_, M, d_part_, st);
+          sp_rs_f32();
+        }
       } else {
-        dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint);
+        if (lb.dsa.o_proj.fmt == kda::kDenseNVFP4) {
+          dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint,
+                       d_part_bf16_, d_sp_nib_all_, d_sp_sf_all_);
+          sp_rs_bf16();
+        } else {
+          dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint,
+                       nullptr, d_sp_nib_all_, d_sp_sf_all_);
+          sp_rs_f32();
+        }
       }
-      sp_post();
+      mhc::post_and_pre_partial_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local,
+                                        d_mhc_fn_full_ + (size_t)(2 * L + 1) * fn_full_elems, mhc_st_.partial,
+                                        nullptr, 1, 0, st);
 
-      sp_pre(2 * L + 1, lb.hc_ffn);
+      const bool sh_nvf4 = (!lb.is_dense && lb.moe.sh_g.fmt == kda::kDenseNVFP4);
+      sp_pre(lb.hc_ffn, !lb.is_dense && !sh_nvf4);
       if (lb.is_dense) {
-        dense_nvfp4_mlp(lb.dense, d_sub_in_, M, d_dense_h_, d_part_, st);
+        dense_nvfp4_mlp(lb.dense, nullptr, M, d_dense_h_, d_part_, st,
+                        d_sp_nib_all_, d_sp_sf_all_, d_part_bf16_);
+        sp_rs_bf16();
       } else {
-        kda::linear_mat(lb.moe.gate_w, d_sub_in_, M, d_gate_logits_, gx::kE, st);
+        kda::linear_mat_nvf4_in(lb.moe.gate_w, d_sp_nib_all_, d_sp_sf_all_, M, d_gate_logits_, gx::kE, st);
         kda::LinearBatchItem sh_in[2] = {{lb.moe.sh_g, d_sh_g_, gx::kI}, {lb.moe.sh_u, d_sh_u_, gx::kI}};
-        kda::linear_batch(d_sub_in_, M, kH, sh_in, 2, st);
+        if (sh_nvf4) kda::linear_batch_nvf4_in(d_sp_nib_all_, d_sp_sf_all_, M, kH, sh_in, 2, st);
+        else kda::linear_batch(d_sub_in_, M, kH, sh_in, 2, st);
         swiglu_clamp_bf16(d_sh_g_, d_sh_u_, M * gx::kI, d_sh_h_, st);
-        kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
+        const bool sh_d_bf16 = (lb.moe.sh_d.fmt == kda::kDenseNVFP4);
+        auto* d_ys_b = reinterpret_cast<__nv_bfloat16*>(d_ys_);
+        if (sh_d_bf16) kda::linear_mat_bf16_out(lb.moe.sh_d, d_sh_h_, M, d_ys_b, kH, st);
+        else kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
         gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
         gx::PrefillCfg pcfg;
-        pcfg.shared = false; pcfg.up = 1; pcfg.down = 1;
-        gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
-        add_f32_inplace(d_part_, d_ys_, M * kH, st);
+        pcfg.shared = false; pcfg.up = 2; pcfg.down = 2;
+        pcfg.yr_bf16 = d_part_bf16_;
+        pcfg.x_nib = d_sp_nib_all_;
+        pcfg.x_sf  = d_sp_sf_all_;
+        if (sh_d_bf16) {
+          gx::moe_prefill_phases(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg,
+                                 gx::kPhBucket | gx::kPhUp | gx::kPhDown);
+          const auto cv = gx::ds_moe_combine_view(M);
+          comm::moe_combine_rs_fp8_128(ch_, cv.dout8, cv.dout_sc, d_route_idx_, cv.pos_of, d_ys_b, d_sub_in_loc_, M, M_pad, st, 48);
+        } else {
+          gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, d_ys_, st, pcfg);
+          sp_rs_bf16();
+        }
       }
-      sp_post();
 
-      if (d_taps) {
-        const int ti = dflash_tap_idx(L);
+      const int ti = d_taps ? dflash_tap_idx(L) : -1;
+      if (L + 1 < kLayers) {
+        mhc::post_and_pre_partial_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local,
+                                          d_mhc_fn_full_ + (size_t)(2 * (L + 1) + 0) * fn_full_elems, mhc_st_.partial,
+                                          (ti >= 0) ? d_pf_taps_loc_ : nullptr, 5, (ti >= 0) ? ti : 0, st);
+      } else {
+        mhc::post_update_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local, st);
         if (ti >= 0) mhc::capture_mean_sp_bf16(d_streams_sp_, n_local, d_pf_taps_loc_, st, 5, ti);
       }
     }
     if (d_taps) {
-      comm::allgather(ch_, d_pf_taps_loc_, d_pf_taps_, (size_t)Q * 5 * kH * sizeof(__nv_bfloat16), st);
+      comm::AgSeg tseg{d_pf_taps_loc_, d_pf_taps_, (size_t)Q * 5 * kH * sizeof(__nv_bfloat16)};
+      comm::allgather_multi(ch_, &tseg, 1, st, 48);
       if (d_taps != d_pf_taps_) {
         CUDA_CHECK(cudaMemcpyAsync(d_taps, d_pf_taps_, (size_t)M * 5 * kH * sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, st));
@@ -402,7 +463,7 @@ void Model::run_layers(int M, const int* d_pos, const int* d_slot, bool is_prefi
       } else {
         gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
         gx::PrefillCfg pcfg;
-        pcfg.shared = false; pcfg.up = 1; pcfg.down = 1;
+        pcfg.shared = false; pcfg.up = 2; pcfg.down = 2;
         gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
         add_f32_inplace(d_part_, d_ys_, M * kH, st);
       }
@@ -443,57 +504,117 @@ StepProfile Model::profile_step(const int32_t* d_tokens, const int* d_pos, const
     const int row0 = ch_.rank * Q;
     const int n_local = std::max(0, std::min(M, row0 + Q) - row0);
     const size_t fn_full_elems = (size_t)4 * mhc::kMix * kH;
-    timed(pf.mhc_compute, [&]() { mhc::embed_broadcast_sp_bf16(embed_tokens_, d_tokens + row0, n_local, d_streams_sp_, st); });
+    timed(pf.mhc_compute, [&]() {
+      mhc::embed_broadcast_sp_bf16(embed_tokens_, d_tokens + row0, n_local, d_streams_sp_, st);
+      mhc::pre_partial_sp_bf16(d_streams_sp_, n_local, d_mhc_fn_full_, mhc_st_.partial, st);
+    });
     for (int L = 0; L < kLayers; ++L) {
       const auto& lb = layers_[L];
       timed(pf.mhc_compute, [&]() {
-        mhc::pre_sp_bf16(d_streams_sp_, n_local, d_mhc_fn_full_ + (size_t)(2 * L + 0) * fn_full_elems, lb.hc_attn,
-                         mhc_st_.partial, mhc_st_.pre, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, st);
+        mhc::pre_finish_norm_nvf4_sp_bf16(mhc_st_.partial, d_streams_sp_, lb.hc_attn, n_local, Q,
+                                          mhc_st_.pre, mhc_st_.post, mhc_st_.comb,
+                                          d_sp_nib_loc_, d_sp_sf_loc_, st);
       });
-      timed(pf.attn_ar, [&]() { comm::allgather(ch_, d_sub_in_loc_, d_sub_in_, (size_t)Q * kH * sizeof(__nv_bfloat16), st); });
-      if (!lb.is_dsa) {
-        timed(pf.kda, [&]() { kda::prefill(lb.kda, kda_st_, lb.sub_idx, 0, kda_sc_, d_sub_in_, M, d_part_, st); });
-      } else {
-        timed(pf.dsa, [&]() { dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint); });
-      }
       timed(pf.attn_ar, [&]() {
-        cast_f32_to_bf16(d_part_, d_part_bf16_, (size_t)M * kH, st);
-        if (M < M_pad) CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0, (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
-        comm::reduce_scatter_bulk_bf16(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st);
+        comm::AgSeg segs[2] = {
+            {d_sp_nib_loc_, d_sp_nib_all_, (size_t)Q * (kH >> 1)},
+            {d_sp_sf_loc_,  d_sp_sf_all_,  (size_t)Q * (kH >> 4)},
+        };
+        comm::allgather_multi(ch_, segs, 2, st, 48);
+        if (lb.is_dsa && lb.dsa.q_a.fmt != kda::kDenseNVFP4)
+          kda::dequant_nvf4_to_bf16(d_sp_nib_all_, d_sp_sf_all_, M, kH, d_sub_in_, st);
       });
-      timed(pf.mhc_compute, [&]() { mhc::post_update_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local, st); });
-
+      if (!lb.is_dsa) {
+        timed(pf.kda, [&]() {
+          kda::prefill(lb.kda, kda_st_, lb.sub_idx, 0, kda_sc_, nullptr, M, d_part_, st,
+                       d_sp_nib_all_, d_sp_sf_all_, d_part_bf16_);
+        });
+        timed(pf.attn_ar, [&]() {
+          if (M < M_pad) CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0, (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
+          comm::reduce_scatter_bulk_fp8_128(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st, 48);
+        });
+      } else {
+        const bool dsa_o_bf16 = (lb.dsa.o_proj.fmt == kda::kDenseNVFP4);
+        timed(pf.dsa, [&]() {
+          dsa::forward(lb.dsa, dsa_pool_, lb.sub_idx, dsa_sc_, d_sub_in_, d_pos, d_slot, M, d_part_, st, max_ctx_hint,
+                       dsa_o_bf16 ? d_part_bf16_ : nullptr, d_sp_nib_all_, d_sp_sf_all_);
+        });
+        timed(pf.attn_ar, [&]() {
+          if (!dsa_o_bf16) cast_f32_to_bf16(d_part_, d_part_bf16_, (size_t)M * kH, st);
+          if (M < M_pad) CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0, (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
+          comm::reduce_scatter_bulk_fp8_128(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st, 48);
+        });
+      }
       timed(pf.mhc_compute, [&]() {
-        mhc::pre_sp_bf16(d_streams_sp_, n_local, d_mhc_fn_full_ + (size_t)(2 * L + 1) * fn_full_elems, lb.hc_ffn,
-                         mhc_st_.partial, mhc_st_.pre, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, st);
+        mhc::post_and_pre_partial_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local,
+                                          d_mhc_fn_full_ + (size_t)(2 * L + 1) * fn_full_elems, mhc_st_.partial,
+                                          nullptr, 1, 0, st);
+        mhc::pre_finish_norm_nvf4_sp_bf16(mhc_st_.partial, d_streams_sp_, lb.hc_ffn, n_local, Q,
+                                          mhc_st_.pre, mhc_st_.post, mhc_st_.comb,
+                                          d_sp_nib_loc_, d_sp_sf_loc_, st);
       });
-      timed(pf.mlp_ar, [&]() { comm::allgather(ch_, d_sub_in_loc_, d_sub_in_, (size_t)Q * kH * sizeof(__nv_bfloat16), st); });
+      timed(pf.mlp_ar, [&]() {
+        comm::AgSeg segs[2] = {
+            {d_sp_nib_loc_, d_sp_nib_all_, (size_t)Q * (kH >> 1)},
+            {d_sp_sf_loc_,  d_sp_sf_all_,  (size_t)Q * (kH >> 4)},
+        };
+        comm::allgather_multi(ch_, segs, 2, st, 48);
+      });
       if (lb.is_dense) {
-        timed(pf.dense_mlp, [&]() { dense_nvfp4_mlp(lb.dense, d_sub_in_, M, d_dense_h_, d_part_, st); });
+        timed(pf.dense_mlp, [&]() {
+          dense_nvfp4_mlp(lb.dense, nullptr, M, d_dense_h_, d_part_, st,
+                          d_sp_nib_all_, d_sp_sf_all_, d_part_bf16_);
+        });
+        timed(pf.mlp_ar, [&]() {
+          if (M < M_pad) CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0, (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
+          comm::reduce_scatter_bulk_fp8_128(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st, 48);
+        });
       } else {
         timed(pf.moe_route, [&]() {
-          kda::linear_mat(lb.moe.gate_w, d_sub_in_, M, d_gate_logits_, gx::kE, st);
+          kda::linear_mat_nvf4_in(lb.moe.gate_w, d_sp_nib_all_, d_sp_sf_all_, M, d_gate_logits_, gx::kE, st);
           gx::route(d_gate_logits_, lb.moe.gate_b, M, d_route_idx_, d_route_w_, st, false);
         });
+        const bool sh_d_bf16 = (lb.moe.sh_d.fmt == kda::kDenseNVFP4);
+        auto* d_ys_b = reinterpret_cast<__nv_bfloat16*>(d_ys_);
         timed(pf.moe_shared, [&]() {
           kda::LinearBatchItem sh_in[2] = {{lb.moe.sh_g, d_sh_g_, gx::kI}, {lb.moe.sh_u, d_sh_u_, gx::kI}};
-          kda::linear_batch(d_sub_in_, M, kH, sh_in, 2, st);
+          kda::linear_batch_nvf4_in(d_sp_nib_all_, d_sp_sf_all_, M, kH, sh_in, 2, st);
           swiglu_clamp_bf16(d_sh_g_, d_sh_u_, M * gx::kI, d_sh_h_, st);
-          kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
+          if (sh_d_bf16) kda::linear_mat_bf16_out(lb.moe.sh_d, d_sh_h_, M, d_ys_b, kH, st);
+          else kda::linear_mat(lb.moe.sh_d, d_sh_h_, M, d_ys_, kH, st);
         });
         timed(pf.moe_routed, [&]() {
           gx::PrefillCfg pcfg;
-          pcfg.shared = false; pcfg.up = 1; pcfg.down = 1;
-          gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
-          add_f32_inplace(d_part_, d_ys_, M * kH, st);
+          pcfg.shared = false; pcfg.up = 2; pcfg.down = 2;
+          pcfg.yr_bf16 = d_part_bf16_;
+          pcfg.x_nib = d_sp_nib_all_;
+          pcfg.x_sf  = d_sp_sf_all_;
+          if (sh_d_bf16) {
+            gx::moe_prefill_phases(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg,
+                                   gx::kPhBucket | gx::kPhUp | gx::kPhDown);
+          } else {
+            gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, d_ys_, st, pcfg);
+          }
+        });
+        timed(pf.mlp_ar, [&]() {
+          if (sh_d_bf16) {
+            const auto cv = gx::ds_moe_combine_view(M);
+            comm::moe_combine_rs_fp8_128(ch_, cv.dout8, cv.dout_sc, d_route_idx_, cv.pos_of, d_ys_b, d_sub_in_loc_, M, M_pad, st, 48);
+          } else {
+            if (M < M_pad) CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0, (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
+            comm::reduce_scatter_bulk_fp8_128(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st, 48);
+          }
         });
       }
-      timed(pf.mlp_ar, [&]() {
-        cast_f32_to_bf16(d_part_, d_part_bf16_, (size_t)M * kH, st);
-        if (M < M_pad) CUDA_CHECK(cudaMemsetAsync(d_part_bf16_ + (size_t)M * kH, 0, (size_t)(M_pad - M) * kH * sizeof(__nv_bfloat16), st));
-        comm::reduce_scatter_bulk_bf16(ch_, d_part_bf16_, d_sub_in_loc_, (size_t)M_pad * kH, st);
+      timed(pf.mhc_compute, [&]() {
+        if (L + 1 < kLayers) {
+          mhc::post_and_pre_partial_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local,
+                                            d_mhc_fn_full_ + (size_t)(2 * (L + 1) + 0) * fn_full_elems, mhc_st_.partial,
+                                            nullptr, 1, 0, st);
+        } else {
+          mhc::post_update_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local, st);
+        }
       });
-      timed(pf.mhc_compute, [&]() { mhc::post_update_sp_bf16(d_streams_sp_, mhc_st_.post, mhc_st_.comb, d_sub_in_loc_, n_local, st); });
     }
     CUDA_CHECK(cudaEventDestroy(e0));
     CUDA_CHECK(cudaEventDestroy(e1));
@@ -544,7 +665,7 @@ StepProfile Model::profile_step(const int32_t* d_tokens, const int* d_pos, const
           gx::moe_decode(lb.moe.routed, d_sub_in_, nullptr, nullptr, M, d_moe_dec_ws_, d_part_, d_ys_, st, dcfg);
         } else {
           gx::PrefillCfg pcfg;
-          pcfg.shared = false; pcfg.up = 1; pcfg.down = 1;
+          pcfg.shared = false; pcfg.up = 2; pcfg.down = 2;
           gx::moe_prefill(lb.moe.routed, d_sub_in_, d_route_idx_, d_route_w_, M, d_moe_pf_ws_, d_part_, nullptr, st, pcfg);
           add_f32_inplace(d_part_, d_ys_, M * kH, st);
         }

@@ -23,7 +23,7 @@ inline constexpr int kVocab = 154880;
 inline constexpr int kVocabUsed = 154856;
 inline constexpr int kVocabPart = kVocab / kTP;  // 38720
 inline constexpr int kMaxRows = 64;
-inline constexpr int kMaxChunk = 4096;
+inline constexpr int kMaxChunk = 32768;
 inline constexpr int kPartialPad = 28;  // 25 floats padded to 28 (112 B, 16-byte aligned for ring AR)
 
 struct Sampling {
@@ -65,7 +65,9 @@ struct LayerBinding {
 
 // NVFP4 dense MLP L0-2 & shared expert helpers (dense_nvfp4.cu)
 void dense_nvfp4_mlp(const DenseMlpW& w, const __nv_bfloat16* x, int M,
-                     __nv_bfloat16* h_ws, float* y_partial, cudaStream_t st);
+                     __nv_bfloat16* h_ws, float* y_partial, cudaStream_t st,
+                     const uint8_t* x_nib = nullptr, const uint8_t* x_sf = nullptr,
+                     __nv_bfloat16* y_partial_bf16 = nullptr);
 void swiglu_clamp_bf16(const float* gate, const float* up, int n, __nv_bfloat16* out, cudaStream_t st);
 void add_f32_inplace(float* dst, const float* src, int n, cudaStream_t st);
 
@@ -213,6 +215,10 @@ class Model {
   __nv_bfloat16 *d_streams_sp_ = nullptr;   // [maxQ, 4, 4096] BF16 (32 MiB)
   __nv_bfloat16 *d_sub_in_loc_ = nullptr;   // [maxQ, 4096] BF16 (8 MiB)
   __nv_bfloat16 *d_pf_taps_loc_ = nullptr;  // [maxQ, 5, 4096] BF16 (40 MiB)
+  uint8_t *d_sp_nib_loc_ = nullptr;         // [maxQ, 2048] NVFP4 nibbles (3.55x smaller SP AllGather!)
+  uint8_t *d_sp_sf_loc_  = nullptr;         // [maxQ, 256]  NVFP4 E4M3 scales
+  uint8_t *d_sp_nib_all_ = nullptr;         // [maxR_pad, 2048] gathered NVFP4 nibbles
+  uint8_t *d_sp_sf_all_  = nullptr;         // [maxR_pad, 256]  gathered NVFP4 scales
   float *d_part_ = nullptr, *d_ys_ = nullptr, *d_gate_logits_ = nullptr;
   float *d_sh_g_ = nullptr, *d_sh_u_ = nullptr, *d_logits_ = nullptr;
   int *d_route_idx_ = nullptr;

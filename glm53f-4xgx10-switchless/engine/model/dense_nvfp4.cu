@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(256) k_quant_dense_nvf4(
 // Fast SM121a NVFP4 x NVFP4 tiled prefill kernel for L0-2 dense MLP (BM=128, BN=64, BK=512 per block).
 // 8 warps = 2 row-halves (64 rows each, MI=4) x 4 col-quarters (16 cols each, NI=2).
 // Cuts dense(3L) at M=4096 from 73.4 ms -> ~6 ms!
-template <bool SWIGLU>
+template <bool SWIGLU, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(256) k_dense_nvf4_prefill(
     const uint8_t* __restrict__ X_nib, const uint8_t* __restrict__ X_sf, int M, int K,
     const uint8_t* __restrict__ Wg, float s2g,
@@ -266,6 +266,16 @@ __global__ void __launch_bounds__(256) k_dense_nvf4_prefill(
           out[(size_t)r1 * N + col]     = __float2bfloat16_rn(calc(2));
           out[(size_t)r1 * N + col + 1] = __float2bfloat16_rn(calc(3));
         }
+      } else if constexpr (OUT_BF16) {
+        __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(Y_out);
+        if (r0 < M) {
+          *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r0 * N + col) =
+              __floats2bfloat162_rn(cg[mi][ni][0] * s2g, cg[mi][ni][1] * s2g);
+        }
+        if (r1 < M) {
+          *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r1 * N + col) =
+              __floats2bfloat162_rn(cg[mi][ni][2] * s2g, cg[mi][ni][3] * s2g);
+        }
       } else {
         float* out = reinterpret_cast<float*>(Y_out);
         if (r0 < M) {
@@ -301,19 +311,31 @@ void ensure_dense_nvf4_ws(size_t need_nib, size_t need_sf, uint8_t*& d_nib, uint
 }  // namespace
 
 void dense_nvfp4_mlp(const DenseMlpW& w, const __nv_bfloat16* x, int M,
-                     __nv_bfloat16* h_ws, float* y_partial, cudaStream_t st) {
+                     __nv_bfloat16* h_ws, float* y_partial, cudaStream_t st,
+                     const uint8_t* x_nib_in, const uint8_t* x_sf_in,
+                     __nv_bfloat16* y_partial_bf16) {
   constexpr int kInterPart = 3072;
   if (M >= 64) {
     uint8_t *xn, *xs;
     ensure_dense_nvf4_ws((size_t)M * (kH >> 1), (size_t)M * (kH >> 4), xn, xs);
-    const size_t ng1 = (size_t)M * (kH >> 4);
-    k_quant_dense_nvf4<<<(unsigned)((ng1 + 255) / 256), 256, 0, st>>>(x, M, kH, xn, xs);
-    k_dense_nvf4_prefill<true><<<dim3(kInterPart / 64, (M + 127) / 128), 256, 0, st>>>(
-        xn, xs, M, kH, w.gate, w.s2_g, w.up, w.s2_u, kInterPart, h_ws);
+    const uint8_t* in_nib = x_nib_in;
+    const uint8_t* in_sf  = x_sf_in;
+    if (!in_nib || !in_sf) {
+      const size_t ng1 = (size_t)M * (kH >> 4);
+      k_quant_dense_nvf4<<<(unsigned)((ng1 + 255) / 256), 256, 0, st>>>(x, M, kH, xn, xs);
+      in_nib = xn; in_sf = xs;
+    }
+    k_dense_nvf4_prefill<true, false><<<dim3(kInterPart / 64, (M + 127) / 128), 256, 0, st>>>(
+        in_nib, in_sf, M, kH, w.gate, w.s2_g, w.up, w.s2_u, kInterPart, h_ws);
     const size_t ng2 = (size_t)M * (kInterPart >> 4);
     k_quant_dense_nvf4<<<(unsigned)((ng2 + 255) / 256), 256, 0, st>>>(h_ws, M, kInterPart, xn, xs);
-    k_dense_nvf4_prefill<false><<<dim3(kH / 64, (M + 127) / 128), 256, 0, st>>>(
-        xn, xs, M, kInterPart, w.down, w.s2_d, nullptr, 1.f, kH, y_partial);
+    if (y_partial_bf16) {
+      k_dense_nvf4_prefill<false, true><<<dim3(kH / 64, (M + 127) / 128), 256, 0, st>>>(
+          xn, xs, M, kInterPart, w.down, w.s2_d, nullptr, 1.f, kH, y_partial_bf16);
+    } else {
+      k_dense_nvf4_prefill<false, false><<<dim3(kH / 64, (M + 127) / 128), 256, 0, st>>>(
+          xn, xs, M, kInterPart, w.down, w.s2_d, nullptr, 1.f, kH, y_partial);
+    }
     return;
   }
   dim3 g_gu(kInterPart / 8, (M + 15) / 16);

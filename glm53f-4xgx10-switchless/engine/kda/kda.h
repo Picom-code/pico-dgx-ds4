@@ -114,12 +114,22 @@ void decode(const LayerW& w, State& st, int layer, Scratch& sc,
             float* y_partial, cudaStream_t stream, SpecBuf* spec = nullptr);
 
 // Prefill T rows of one slot using chunk-64 WY algorithm:
+// If x_nib/x_sf are non-null, skips input BF16->NVFP4 quantization (direct from NVFP4 SP AllGather!).
+// If y_partial_bf16 is non-null, writes BF16 partial output directly (skips F32->BF16 cast!).
 void prefill(const LayerW& w, State& st, int layer, int slot, Scratch& sc,
              const __nv_bfloat16* x, int T,
-             float* y_partial, cudaStream_t stream);
+             float* y_partial, cudaStream_t stream,
+             const uint8_t* x_nib = nullptr, const uint8_t* x_sf = nullptr,
+             __nv_bfloat16* y_partial_bf16 = nullptr);
 
 void linear_mat(const Mat& w, const __nv_bfloat16* x, int M, float* y, int ldy, cudaStream_t stream);
-struct LinearBatchItem { Mat w; float* y; int ldy; };
+void linear_mat_bf16_out(const Mat& w, const __nv_bfloat16* x, int M, __nv_bfloat16* y, int ldy, cudaStream_t stream);
+void linear_mat_nvf4_in(const Mat& w, const uint8_t* x_nib, const uint8_t* x_sf, int M, float* y, int ldy, cudaStream_t stream);
+struct LinearBatchItem { Mat w; float* y; int ldy; __nv_bfloat16* y_bf16 = nullptr; };
 void linear_batch(const __nv_bfloat16* x, int M, int K, const LinearBatchItem* items, int n, cudaStream_t stream);
+void linear_batch_nvf4_in(const uint8_t* x_nib, const uint8_t* x_sf, int M, int K, const LinearBatchItem* items, int n, cudaStream_t stream);
+void quant_bf16_to_nvf4(const __nv_bfloat16* x, int M, int K, uint8_t* x_nib, uint8_t* x_sf, cudaStream_t stream);
+void dequant_nvf4_to_bf16(const uint8_t* x_nib, const uint8_t* x_sf, int M, int K, __nv_bfloat16* x, cudaStream_t stream);
+void prewarm_scratch(int max_rows, cudaStream_t stream);
 
 }  // namespace kda

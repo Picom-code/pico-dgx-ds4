@@ -153,7 +153,7 @@ void finalize(const float* R, const float* S, int M, __nv_bfloat16* out, cudaStr
 // functions (BF16: copied), each pick's down output kept in f32 and combined per row in expert-id order (the
 // decode step's order). A fused FP8 shared expert (LayerW::sh) as a dense FP8 GEMM. Outputs as moe_decode:
 // yr, ys f32 [T][6144]. (GLM-5.3's FP4-activation path, which changed outputs, is not in this engine.)
-constexpr int kMaxChunk = 8192;
+constexpr int kMaxChunk = 32768;
 struct PrefillCfg {
   bool shared = true;                          // run the fused shared expert (if the layer has one)
   // bench diagnostics, INT4 layers only (wrong results): the gate/up kernel (up 1) with 1 no weights, 2 no MMAs, 4 no
@@ -175,6 +175,10 @@ struct PrefillCfg {
   int yr_kb = 0;               // chained down: the L2 budget of the yr columns in flight, KB (0: the default)
   int chain_q = 4;             // chained down: passes claimed round-robin (fewer waits, h re-read from L2)
   cudaStream_t side = nullptr;  // if set, the shared expert runs on it (forked and joined with events)
+  __nv_bfloat16* yr_bf16 = nullptr;  // if set (up=2, down=2 fused ds41f path), write routed+ys directly to BF16!
+  const uint8_t* x_nib = nullptr;    // optional pre-quantized NVFP4 activation nibbles [T, kH/2] (skips quant)
+  const uint8_t* x_sf = nullptr;     // optional pre-quantized NVFP4 activation scales [T, kH/16]
+  const __nv_bfloat16* ys_bf16 = nullptr;  // optional BF16 shared-expert output [T, kH] (2x less DRAM than F32 ys!)
 };
 // ws: prefill_ws_bytes(T) for the largest chunk, zeroed once before the first call (its counters reset
 // themselves); a call's results do not depend on the other rows of the chunk.
@@ -192,5 +196,12 @@ PrefillView prefill_view(void* ws, int T);
 enum PrefillPhase { kPhBucket = 1, kPhUp = 2, kPhDown = 4, kPhCombine = 8, kPhShared = 16, kPhAll = 31 };
 void moe_prefill_phases(const LayerW& L, const __nv_bfloat16* x, const int* idx, const float* w, int T, void* ws,
                         float* yr, float* ys, cudaStream_t st, const PrefillCfg& cfg, int phases);
+
+struct DsCombineView {
+  const uint8_t* dout8 = nullptr;
+  const float* dout_sc = nullptr;
+  const int* pos_of = nullptr;
+};
+DsCombineView ds_moe_combine_view(int T);
 
 }  // namespace gx
