@@ -1,8 +1,20 @@
 # GLM-5.3-Flash on 4× DGX Spark (`glm53f-4xgx10-switchless`)
 
-Native C++/CUDA TP=4 inference engine for **NVIDIA `GLM-5.3-Flash-NVFP4`** (`Glm5NextForConditionalGeneration`: 45-layer hybrid 34× KDA linear attention + 11× DSA sparse MLA + 128-expert NVFP4 MoE + native CUDA DFlash2 speculative decoding + BF16 vision encoder sidecar) on **four switchless 200G ConnectX-7 RoCE DGX Sparks (NVIDIA GB10 / SM121a)**.
+Native C++/CUDA TP=4 inference engine for **[`nvidia/GLM-5.3-Flash-NVFP4`](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4)** (`Glm5NextForConditionalGeneration`: 45-layer hybrid 34× KDA linear attention + 11× DSA sparse MLA + 128-expert NVFP4 MoE + native CUDA DFlash2 speculative decoding + BF16 vision encoder sidecar) on **four switchless 200G ConnectX-7 RoCE DGX Sparks (NVIDIA GB10 / SM121a)**.
 
 No vLLM, no Ray, no PyTorch in the inference loop — one converted `.glw` file per rank, native RoCEv2 RingBus collectives, 1M-token Block-16 FP4 KV pool, lossless batch-vs-solo identity, ~43–47 GiB free unified RAM per Spark, and **42–44 s cold boot**.
+
+## Weights to Use
+
+| Component | Hugging Face Checkpoint | How It Is Used |
+|---|---|---|
+| **Base Model (required)** | [`nvidia/GLM-5.3-Flash-NVFP4`](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | Official NVIDIA NVFP4 checkpoint (`Glm5NextForConditionalGeneration`). Convert to per-rank `rank{0..3}.w4.glw` via `glw_convert --dense w4` (keeps NVFP4 MoE bit-exact, packs dense projections to `NVFP4_B16`/`FP8_ROW`, and exports `vision.safetensors` + `tokenizer.json` for rank 0). |
+| **DFlash2 Drafter (recommended)** | [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) (validated rev `bf582e4e`) | Speculative block drafter for `--dflash2`. Pack to per-rank `dflash2_rank{0..3}.glw` via `dflash2_pack --dense w4`. |
+
+```bash
+huggingface-cli download nvidia/GLM-5.3-Flash-NVFP4 --local-dir /path/to/GLM-5.3-Flash-NVFP4
+huggingface-cli download incoai/GLM-5.3-Flash-DFlash2 --revision bf582e4e --local-dir /path/to/GLM-5.3-Flash-DFlash2
+```
 
 ---
 
