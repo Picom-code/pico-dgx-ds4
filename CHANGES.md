@@ -244,6 +244,7 @@ route's and answered by the same pipeline; only the answer is written differentl
 |---|---|---|
 | `/v1/messages`: thinking, text and `tool_use` blocks, `tool_result` turns, Anthropic stop reasons, usage and SSE events (`ping` while waiting) | on | `thinking` `enabled` / `adaptive` / `disabled` and `output_config.effort` (or the tier of `budget_tokens`) map onto the existing thinking and effort rules |
 | Reasoning goes out in thinking blocks and comes back as `reasoning_content` | on | a tool-result turn reuses the whole previous turn (`cache_read_input_tokens`); Claude Code's per-request `x-anthropic-billing-header` system part is dropped so it does not break the reuse |
+| Tool calls come back as the model wrote them | on | the server remembers each answered call's arguments by `tool_use` id (16,384 calls, 64 MiB), so a client's rewriting of tool inputs (Claude Code drops `cd <cwd> &&`, adds defaults) no longer ends the reuse inside the previous turn |
 | `/v1/messages/count_tokens` | on | tokenises the prompt the request would get; no engine work |
 | The key is also read from `x-api-key` | on | on every route; `Authorization: Bearer` works as before |
 | `/v1/models` carries Anthropic's fields beside OpenAI's | on | OpenAI clients see extra fields only |

@@ -78,6 +78,8 @@ pub struct App {
     pub gate: Arc<Gate>,
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
+    /// Anthropic route: the arguments of the tool calls answered, as the model wrote them (anthropic.rs)
+    pub tool_memory: crate::anthropic::ToolMemory,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
@@ -88,7 +90,7 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        Arc::new(App { cfg, tok, engine, gate, image_rows, tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20), sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its

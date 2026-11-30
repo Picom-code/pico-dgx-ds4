@@ -12,6 +12,12 @@
 //! conversation that has tools, so the next prompt starts with the previous prompt and the model's own
 //! output, and the session table reuses it (reported as cache_read_input_tokens). `cache_control`
 //! marks are ignored: every prompt's longest known prefix is reused whether it is marked or not.
+//!
+//! Clients rewrite the tool calls they send back: Claude Code drops a leading `cd <cwd> &&` from a Bash
+//! command and adds defaults (`"replace_all": false` first in an Edit's input). Rendered as sent, the
+//! previous turn's prompt would end inside the model's own output, and so would the reuse. So the
+//! server remembers the arguments of every tool call it answered with (`ToolMemory`, by tool_use id)
+//! and renders those, as the model wrote them, when the call comes back.
 
 use crate::encoding::Delta;
 use crate::server::{admit, check_auth, collect, dump, prepare, start, stream, ApiError, App, End, Finish, Flavor, Wire};
@@ -21,7 +27,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 /// A prefix of the system prompt parts that are dropped: Claude Code's `x-anthropic-billing-header: …`
 /// part changes with every request, and kept, it would end the reusable prefix at the first tokens.
@@ -32,6 +39,54 @@ const DROPPED_SYSTEM_PREFIX: &str = "x-anthropic-";
 fn placeholder(kind: &str) -> String {
     format!("[{kind} omitted: not supported in tool results]")
 }
+
+/// The arguments of the tool calls this server answered with, as the model wrote them, by tool_use id
+/// (see the module doc), the oldest forgotten first beyond `max_calls` calls or `max_bytes` bytes.
+pub struct ToolMemory {
+    max_calls: usize,
+    max_bytes: usize,
+    inner: Mutex<MemoryInner>,
+}
+
+#[derive(Default)]
+struct MemoryInner {
+    calls: HashMap<String, (String, String)>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl ToolMemory {
+    pub fn new(max_calls: usize, max_bytes: usize) -> Self {
+        ToolMemory { max_calls, max_bytes, inner: Mutex::new(MemoryInner::default()) }
+    }
+
+    pub fn remember(&self, id: String, name: String, arguments: String) {
+        let mut m = self.inner.lock().unwrap();
+        let size = id.len() + name.len() + arguments.len();
+        if let Some((n, a)) = m.calls.insert(id.clone(), (name, arguments)) {
+            m.bytes -= id.len() + n.len() + a.len();
+        } else {
+            m.order.push_back(id);
+        }
+        m.bytes += size;
+        while m.calls.len() > self.max_calls || m.bytes > self.max_bytes {
+            let Some(old) = m.order.pop_front() else { break };
+            if let Some((n, a)) = m.calls.remove(&old) {
+                m.bytes -= old.len() + n.len() + a.len();
+            }
+        }
+    }
+
+    /// The arguments the model wrote for the call `id`, if it was to the tool `name`.
+    pub fn recall(&self, id: &str, name: &str) -> Option<String> {
+        let m = self.inner.lock().unwrap();
+        m.calls.get(id).filter(|(n, _)| n == name).map(|(_, a)| a.clone())
+    }
+}
+
+/// How a request's tool_use blocks are rendered: the arguments a tool call had when the model wrote it,
+/// if the server still knows them (by id and name), else the input the client sent.
+pub type Recall<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 
 /// The text of a system prompt: a string, or a list of text blocks (or strings), joined by blank lines.
 fn system_text(v: Option<&Value>) -> Result<Option<String>, String> {
@@ -124,7 +179,7 @@ fn tool_result_text(b: &Value) -> String {
 /// message per tool result (first, the order the encoding merges them in) and then one user message
 /// with the rest, and a system message within the conversation (Claude Code sends its environment
 /// that way) as a system message, which the encoding renders where it stands.
-fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>) -> Result<(), String> {
+fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>, recall: Recall) -> Result<(), String> {
     let o = m.as_object().ok_or(format!("messages[{i}] is not an object"))?;
     let role = match o.get("role").and_then(Value::as_str) {
         Some(r @ ("user" | "assistant")) => r,
@@ -166,7 +221,8 @@ fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>) -> Result<(), Stri
                         None | Some(Value::Null) => json!({}),
                         Some(v) => v.clone(),
                     };
-                    calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": input.to_string()}}));
+                    let arguments = recall(id, name).unwrap_or_else(|| input.to_string());
+                    calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}));
                 }
                 // the model never wrote these: nothing of them goes back into its prompt
                 Some("redacted_thinking") => {}
@@ -251,7 +307,7 @@ fn effort_for_budget(budget: i64) -> &'static str {
 ///   `thinking.budget_tokens`; it says how much only, so on its own it does not switch thinking on.
 /// - tool_choice `none` offers no tools; `auto`, `any` and `tool` offer them all (the model cannot be
 ///   made to call one).
-pub fn to_chat_request(req: &Value) -> Result<Value, String> {
+pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
     let mut messages = Vec::new();
     if let Some(sys) = system_text(r.get("system"))? {
@@ -262,7 +318,7 @@ pub fn to_chat_request(req: &Value) -> Result<Value, String> {
         return Err("messages must not be empty".into());
     }
     for (i, m) in msgs.iter().enumerate() {
-        convert_message(i, m, &mut messages)?;
+        convert_message(i, m, &mut messages, recall)?;
     }
     let mut out = Map::new();
     out.insert("messages".into(), Value::Array(messages));
@@ -337,11 +393,13 @@ pub(crate) struct Out {
     /// the block being written (always the last one)
     open: Option<Kind>,
     calls: usize,
+    /// the tool calls written since `take_calls` was last asked: (id, name, the model's arguments)
+    written: Vec<(String, String, String)>,
 }
 
 impl Out {
     pub(crate) fn new(hex: &str, model: String) -> Self {
-        Out { id: format!("msg_{hex}"), model, blocks: Vec::new(), open: None, calls: 0 }
+        Out { id: format!("msg_{hex}"), model, blocks: Vec::new(), open: None, calls: 0, written: Vec::new() }
     }
 
     /// The opaque signature of a thinking block. Nothing checks it: clients only keep it and send it
@@ -402,15 +460,18 @@ impl Out {
             }
             Delta::ToolCall(_, name, args) => {
                 self.close(&mut ev);
+                let id = format!("toolu_{}_{}", &self.id[4..], self.calls);
+                self.calls += 1;
                 let input: Value = match serde_json::from_str::<Value>(&args) {
-                    Ok(v @ Value::Object(_)) => v,
+                    Ok(v @ Value::Object(_)) => {
+                        self.written.push((id.clone(), name.clone(), args));
+                        v
+                    }
                     _ => {
                         eprintln!("anthropic: {}: tool call {name} has arguments that are not a JSON object: {args:?}", self.id);
                         json!({})
                     }
                 };
-                let id = format!("toolu_{}_{}", &self.id[4..], self.calls);
-                self.calls += 1;
                 let index = self.blocks.len();
                 ev.push(json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}));
                 ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}));
@@ -419,6 +480,11 @@ impl Out {
             }
         }
         ev
+    }
+
+    /// The tool calls written since the last time this was asked, for the ToolMemory.
+    pub(crate) fn take_calls(&mut self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut self.written)
     }
 
     /// Close the last block, and give an answer with nothing but reasoning an empty text block: clients
@@ -472,14 +538,23 @@ fn event(v: Value) -> Event {
 
 /// Anthropic's SSE stream: named events, a `ping` event to keep it alive, an `error` event to end a
 /// failed one.
-struct AnthropicWire(Out);
+struct AnthropicWire(Out, Arc<App>);
+
+/// Remember the tool calls `out` has written.
+fn remember_calls(app: &App, out: &mut Out) {
+    for (id, name, args) in out.take_calls() {
+        app.tool_memory.remember(id, name, args);
+    }
+}
 
 impl Wire for AnthropicWire {
     fn start(&mut self, prompt_tokens: usize) -> Vec<Event> {
         self.0.start(prompt_tokens).into_iter().map(event).collect()
     }
     fn delta(&mut self, d: Delta) -> Vec<Event> {
-        self.0.delta(d).into_iter().map(event).collect()
+        let events = self.0.delta(d).into_iter().map(event).collect();
+        remember_calls(&self.1, &mut self.0);
+        events
     }
     fn finish(&mut self, end: &End) -> Vec<Event> {
         self.0.finish(end).into_iter().map(event).collect()
@@ -496,7 +571,7 @@ impl Wire for AnthropicWire {
 fn read_request(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(Value, Value), ApiError> {
     check_auth(app, headers)?;
     let req: Value = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
-    let chat = to_chat_request(&req).map_err(ApiError::bad_request)?;
+    let chat = to_chat_request(&req, &|id, name| app.tool_memory.recall(id, name)).map_err(ApiError::bad_request)?;
     Ok((req, chat))
 }
 
@@ -518,7 +593,8 @@ pub async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Byt
     };
     let mut out = Out::new(&app.random_hex(24), model);
     if a.p.stream {
-        return stream(app, a.p, a.req, a.pass, AnthropicWire(out));
+        let wire = AnthropicWire(out, app.clone());
+        return stream(app, a.p, a.req, a.pass, wire);
     }
     let mut gen = match start(&app, &a.p, a.pass.expect("a request that is not a stream has passed the gate")).await {
         Ok(g) => g,
@@ -532,6 +608,7 @@ pub async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Byt
     for d in deltas {
         out.delta(d);
     }
+    remember_calls(&app, &mut out);
     let body = out.message(&end);
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -565,7 +642,7 @@ mod tests {
     use crate::server::{tests::cfg, ServerConfig, Usage};
 
     fn chat(req: Value) -> Value {
-        to_chat_request(&req).unwrap_or_else(|e| panic!("{req}: {e}"))
+        to_chat_request(&req, &|_, _| None).unwrap_or_else(|e| panic!("{req}: {e}"))
     }
 
     fn prompt(cfg: &ServerConfig, req: &Value) -> String {
@@ -585,7 +662,7 @@ mod tests {
         assert_eq!(a("x-anthropic-billing-header: cch=11111;"), a("x-anthropic-billing-header: cch=22222;"));
         assert_eq!(chat(json!({"system": "plain", "messages": [{"role": "user", "content": "q"}]}))["messages"][0]["content"], "plain");
         assert_eq!(chat(json!({"system": [], "messages": [{"role": "user", "content": "q"}]}))["messages"][0]["role"], "user");
-        assert!(to_chat_request(&json!({"system": [{"type": "image"}], "messages": [{"role": "user", "content": "q"}]})).is_err());
+        assert!(to_chat_request(&json!({"system": [{"type": "image"}], "messages": [{"role": "user", "content": "q"}]}), &|_, _| None).is_err());
     }
 
     #[test]
@@ -639,7 +716,7 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "x"}], "tool_choice": {"type": "sometimes"}}),
             json!({"messages": [{"role": "user", "content": "x"}], "thinking": {"type": "maybe"}}),
         ] {
-            assert!(to_chat_request(&bad).is_err(), "{bad}");
+            assert!(to_chat_request(&bad, &|_, _| None).is_err(), "{bad}");
         }
     }
 
@@ -770,6 +847,71 @@ mod tests {
             let first = format!("{turn1}{generated}");
             assert!(turn2.starts_with(&first), "{encoding:?}\nturn 1 + output:\n{first:?}\nturn 2:\n{turn2:?}");
         }
+    }
+
+    /// A client that rewrites the tool calls it sends back (Claude Code drops a leading `cd <cwd> &&`
+    /// and puts defaults first) still gets the whole previous turn reused: the server renders the calls
+    /// as the model wrote them. Without the memory, the prompt would leave the previous turn's.
+    #[test]
+    fn rewritten_tool_calls_are_rendered_as_written() {
+        for encoding in [Encoding::V41, Encoding::V41_1017] {
+            let cfg = ServerConfig { encoding, ..cfg() };
+            let tools = json!([
+                {"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}, "description": {"type": "string"}}}},
+                {"name": "Edit", "input_schema": {"type": "object", "properties": {"replace_all": {"type": "boolean"}, "file_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}}}}]);
+            let req = |messages: &Vec<Value>| json!({"max_tokens": 100, "thinking": {"type": "adaptive"}, "tools": tools, "messages": messages});
+            let mut messages = vec![json!({"role": "user", "content": "Fix it."})];
+            let turn1 = prompt(&cfg, &chat(req(&messages)));
+            let calls = crate::encoding::render_tool_calls(&[
+                (json!("Bash"), json!({"command": "cd /w && python3 -m unittest", "description": "Run tests"})),
+                (json!("Edit"), json!({"file_path": "/w/a.py", "old_string": "a", "new_string": "b"})),
+            ]);
+            let generated = format!("Run and fix.</think>{calls}");
+            let mut parser = crate::encoding::StreamParser::with_tools(ThinkingMode::Thinking, true);
+            let mut deltas = Vec::new();
+            parser.push(&generated, &mut deltas);
+            parser.finish(&mut deltas);
+            let memory = ToolMemory::new(100, 1 << 20);
+            let mut out = Out::new("abc", "m".into());
+            for d in deltas {
+                out.delta(d);
+            }
+            for (id, name, args) in out.take_calls() {
+                memory.remember(id, name, args);
+            }
+            let end = End { finish: Finish::ToolCalls, usage: Usage { prompt: 10, cached: 0, completion: 5, reasoning: 1 }, stop_sequence: None };
+            let mut content = out.message(&end)["content"].clone();
+            // what Claude Code sends back
+            content[1]["input"] = json!({"command": "python3 -m unittest", "description": "Run tests"});
+            content[2]["input"] = json!({"replace_all": false, "file_path": "/w/a.py", "old_string": "a", "new_string": "b"});
+            let ids = [content[1]["id"].clone(), content[2]["id"].clone()];
+            messages.push(json!({"role": "assistant", "content": content}));
+            messages.push(json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": ids[0], "content": "FAIL"},
+                {"type": "tool_result", "tool_use_id": ids[1], "content": "edited"}]}));
+            let first = format!("{turn1}{generated}");
+            let recalled = to_chat_request(&req(&messages), &|id, name| memory.recall(id, name)).unwrap();
+            let turn2 = prompt(&cfg, &recalled);
+            assert!(turn2.starts_with(&first), "{encoding:?}\nturn 1 + output:\n{first:?}\nturn 2:\n{turn2:?}");
+            // as sent, the prompt leaves the previous turn's inside the model's output
+            assert!(!prompt(&cfg, &chat(req(&messages))).starts_with(&first));
+        }
+    }
+
+    #[test]
+    fn tool_memory_is_bounded() {
+        let m = ToolMemory::new(3, 1000);
+        for i in 0..4 {
+            m.remember(format!("t{i}"), "f".into(), format!("{{\"i\": {i}}}"));
+        }
+        assert_eq!(m.recall("t0", "f"), None, "the oldest is forgotten beyond max_calls");
+        assert_eq!(m.recall("t3", "f").as_deref(), Some("{\"i\": 3}"));
+        assert_eq!(m.recall("t3", "g"), None, "a call to another tool is not this one");
+        m.remember("big".into(), "f".into(), "x".repeat(990));
+        assert_eq!((m.recall("t1", "f"), m.recall("t2", "f"), m.recall("t3", "f")), (None, None, None), "beyond max_bytes the oldest go");
+        assert!(m.recall("big", "f").is_some());
+        m.remember("big".into(), "f".into(), "{}".into());
+        assert_eq!(m.recall("big", "f").as_deref(), Some("{}"));
     }
 
     fn end(finish: Finish, stop: Option<&str>) -> End {
