@@ -87,11 +87,20 @@ command and puts defaults first in an input (`"replace_all": false` in an Edit).
 the next prompt would leave the last one inside the model's own output. On the live endpoint, before
 this was handled, two of five turns of a Claude Code bug-fix session lost 92 and 228 tokens of the
 previous turn that way. So the server remembers the arguments of every tool call it answered with, by
-`tool_use` id (the last 16,384 calls, at most 64 MiB, in memory: a restart forgets them). When a call
-comes back with that id and tool name, it is rendered as the model wrote it, whatever the client did
-to its input. The model's history then shows what it actually wrote. The tool's result is for the
-client's version, which, for these rewrites, does the same thing
-(`anthropic::tests::rewritten_tool_calls_are_rendered_as_written`).
+`tool_use` id (the last 16,384 calls, at most 64 MiB of retained string data, in memory: a restart
+forgets them). When a call comes back from the same direct TCP peer with that id and tool name, it is
+rendered as the model wrote it, whatever the client did to its input; each remembered id is used at
+most once per request. The model's history then shows what it actually wrote. The tool's result is
+for the client's version, which, for these rewrites, does the same thing
+(`anthropic::tests::rewritten_tool_calls_are_rendered_as_written`). With the fix live, a Claude Code
+session in which the client rewrote three calls (two Bash, one Edit) reused all of the previous turn
+on every turn.
+
+A returned tool id selects remembered arguments, so the ids are unguessable: message ids (which tool
+ids extend) come from the OS's entropy (`/dev/urandom`), not from the time and a counter. Forwarded
+client headers do not choose the peer. A client whose IP changes falls back to the inputs it sends; a
+shared proxy is a single TCP peer, so this is not tenant isolation. Keep an unauthenticated listener on
+a trusted network, and treat tool ids as private conversation data.
 
 A client that drops the thinking blocks still gets answers, but its next prompt differs from the
 last one where the reasoning was, and only what comes before is reused.

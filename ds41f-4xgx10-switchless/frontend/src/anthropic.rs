@@ -22,12 +22,15 @@
 use crate::encoding::Delta;
 use crate::server::{admit, check_auth, collect, dump, prepare, start, stream, ApiError, App, End, Finish, Flavor, Wire};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Read};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 /// A prefix of the system prompt parts that are dropped: Claude Code's `x-anthropic-billing-header: …`
@@ -50,7 +53,7 @@ pub struct ToolMemory {
 
 #[derive(Default)]
 struct MemoryInner {
-    calls: HashMap<String, (String, String)>,
+    calls: HashMap<String, (IpAddr, String, String)>,
     order: VecDeque<String>,
     bytes: usize,
 }
@@ -60,10 +63,10 @@ impl ToolMemory {
         ToolMemory { max_calls, max_bytes, inner: Mutex::new(MemoryInner::default()) }
     }
 
-    pub fn remember(&self, id: String, name: String, arguments: String) {
+    pub fn remember(&self, peer: IpAddr, id: String, name: String, arguments: String) {
         let mut m = self.inner.lock().unwrap();
         let size = id.len() + name.len() + arguments.len();
-        if let Some((n, a)) = m.calls.insert(id.clone(), (name, arguments)) {
+        if let Some((_, n, a)) = m.calls.insert(id.clone(), (peer, name, arguments)) {
             m.bytes -= id.len() + n.len() + a.len();
         } else {
             m.order.push_back(id);
@@ -71,16 +74,30 @@ impl ToolMemory {
         m.bytes += size;
         while m.calls.len() > self.max_calls || m.bytes > self.max_bytes {
             let Some(old) = m.order.pop_front() else { break };
-            if let Some((n, a)) = m.calls.remove(&old) {
+            if let Some((_, n, a)) = m.calls.remove(&old) {
                 m.bytes -= old.len() + n.len() + a.len();
             }
         }
     }
 
-    /// The arguments the model wrote for the call `id`, if it was to the tool `name`.
-    pub fn recall(&self, id: &str, name: &str) -> Option<String> {
+    /// Only recall arguments for the issuing TCP peer and matching tool name.
+    fn recall(&self, peer: IpAddr, id: &str, name: &str) -> Option<String> {
         let m = self.inner.lock().unwrap();
-        m.calls.get(id).filter(|(n, _)| n == name).map(|(_, a)| a.clone())
+        m.calls.get(id).filter(|(owner, n, _)| *owner == peer && n == name).map(|(_, _, a)| a.clone())
+    }
+
+    /// Honor each issued tool ID once per submitted history. A duplicate can
+    /// use its client input, but cannot multiply a large remembered payload.
+    fn request_recall(&self, peer: IpAddr) -> impl Fn(&str, &str) -> Option<String> + '_ {
+        let seen = RefCell::new(HashSet::<String>::new());
+        move |id, name| {
+            if seen.borrow().contains(id) {
+                return None;
+            }
+            let args = self.recall(peer, id, name)?;
+            seen.borrow_mut().insert(id.to_owned());
+            Some(args)
+        }
     }
 }
 
@@ -538,12 +555,12 @@ fn event(v: Value) -> Event {
 
 /// Anthropic's SSE stream: named events, a `ping` event to keep it alive, an `error` event to end a
 /// failed one.
-struct AnthropicWire(Out, Arc<App>);
+struct AnthropicWire(Out, Arc<App>, IpAddr);
 
 /// Remember the tool calls `out` has written.
-fn remember_calls(app: &App, out: &mut Out) {
+fn remember_calls(app: &App, peer: IpAddr, out: &mut Out) {
     for (id, name, args) in out.take_calls() {
-        app.tool_memory.remember(id, name, args);
+        app.tool_memory.remember(peer, id, name, args);
     }
 }
 
@@ -553,7 +570,7 @@ impl Wire for AnthropicWire {
     }
     fn delta(&mut self, d: Delta) -> Vec<Event> {
         let events = self.0.delta(d).into_iter().map(event).collect();
-        remember_calls(&self.1, &mut self.0);
+        remember_calls(&self.1, self.2, &mut self.0);
         events
     }
     fn finish(&mut self, end: &End) -> Vec<Event> {
@@ -568,17 +585,31 @@ impl Wire for AnthropicWire {
 }
 
 /// The request's JSON and its translation, or the error to answer with.
-fn read_request(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<(Value, Value), ApiError> {
+fn read_request(app: &App, peer: IpAddr, headers: &HeaderMap, body: &[u8]) -> Result<(Value, Value), ApiError> {
     check_auth(app, headers)?;
     let req: Value = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
-    let chat = to_chat_request(&req, &|id, name| app.tool_memory.recall(id, name)).map_err(ApiError::bad_request)?;
+    let chat = to_chat_request(&req, &app.tool_memory.request_recall(peer)).map_err(ApiError::bad_request)?;
     Ok((req, chat))
 }
 
+// A returned tool ID now grants access to remembered arguments. Message IDs
+// that prefix those tool IDs need OS entropy, not time/counter uniqueness.
+fn message_id_hex(mut entropy: impl Read) -> io::Result<String> {
+    use std::fmt::Write;
+    let mut bytes = [0_u8; 16];
+    entropy.read_exact(&mut bytes)?;
+    let mut s = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        write!(s, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    Ok(s)
+}
+
 /// POST /v1/messages
-pub async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let fail = |e: ApiError| e.response_as(Flavor::Anthropic);
-    let (req, chat) = match read_request(&app, &headers, &body) {
+    let peer = peer.ip().to_canonical();
+    let (req, chat) = match read_request(&app, peer, &headers, &body) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -587,13 +618,20 @@ pub async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Byt
         return fail(ApiError::bad_request("max_tokens: field required"));
     }
     let model = req.get("model").and_then(Value::as_str).unwrap_or(&app.cfg.model_name).to_string();
+    let id = match std::fs::File::open("/dev/urandom").and_then(message_id_hex) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("anthropic: could not obtain message ID entropy: {e}");
+            return fail(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not allocate message ID"));
+        }
+    };
     let a = match admit(&app, chat, Some(req)).await {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
-    let mut out = Out::new(&app.random_hex(24), model);
+    let mut out = Out::new(&id, model);
     if a.p.stream {
-        let wire = AnthropicWire(out, app.clone());
+        let wire = AnthropicWire(out, app.clone(), peer);
         return stream(app, a.p, a.req, a.pass, wire);
     }
     let mut gen = match start(&app, &a.p, a.pass.expect("a request that is not a stream has passed the gate")).await {
@@ -608,16 +646,16 @@ pub async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Byt
     for d in deltas {
         out.delta(d);
     }
-    remember_calls(&app, &mut out);
+    remember_calls(&app, peer, &mut out);
     let body = out.message(&end);
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
 /// POST /v1/messages/count_tokens: the prompt the request would be answered with, in tokens (images
 /// count as their placeholders). The engine is not involved.
-pub async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let fail = |e: ApiError| e.response_as(Flavor::Anthropic);
-    let (_, mut chat) = match read_request(&app, &headers, &body) {
+    let (_, mut chat) = match read_request(&app, peer.ip().to_canonical(), &headers, &body) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -640,6 +678,7 @@ mod tests {
     use super::*;
     use crate::encoding::{Encoding, ThinkingMode};
     use crate::server::{tests::cfg, ServerConfig, Usage};
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
     fn chat(req: Value) -> Value {
         to_chat_request(&req, &|_, _| None).unwrap_or_else(|e| panic!("{req}: {e}"))
@@ -877,7 +916,7 @@ mod tests {
                 out.delta(d);
             }
             for (id, name, args) in out.take_calls() {
-                memory.remember(id, name, args);
+                memory.remember(PEER, id, name, args);
             }
             let end = End { finish: Finish::ToolCalls, usage: Usage { prompt: 10, cached: 0, completion: 5, reasoning: 1 }, stop_sequence: None };
             let mut content = out.message(&end)["content"].clone();
@@ -890,7 +929,7 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": ids[0], "content": "FAIL"},
                 {"type": "tool_result", "tool_use_id": ids[1], "content": "edited"}]}));
             let first = format!("{turn1}{generated}");
-            let recalled = to_chat_request(&req(&messages), &|id, name| memory.recall(id, name)).unwrap();
+            let recalled = to_chat_request(&req(&messages), &memory.request_recall(PEER)).unwrap();
             let turn2 = prompt(&cfg, &recalled);
             assert!(turn2.starts_with(&first), "{encoding:?}\nturn 1 + output:\n{first:?}\nturn 2:\n{turn2:?}");
             // as sent, the prompt leaves the previous turn's inside the model's output
@@ -899,19 +938,47 @@ mod tests {
     }
 
     #[test]
+    fn message_ids_use_all_entropy_and_fail_closed() {
+        let data = [0x00, 0xf1, 0x02, 0xe3, 0x04, 0xd5, 0x06, 0xc7, 0x08, 0xb9, 0x0a, 0xab, 0x0c, 0x9d, 0x0e, 0x8f];
+        assert_eq!(message_id_hex(&data[..]).unwrap(), "00f102e304d506c708b90aab0c9d0e8f");
+        assert!(message_id_hex(&data[..15]).is_err());
+    }
+
+    #[test]
+    fn tool_memory_stays_on_the_issuing_peer() {
+        let origin = "127.0.0.1".parse().unwrap();
+        let different_peer = "127.0.0.2".parse().unwrap();
+        let m = ToolMemory::new(3, 1000);
+        m.remember(origin, "toolu_123".into(), "Edit".into(), "{}".into());
+        assert_eq!(m.request_recall(different_peer)("toolu_123", "Edit"), None);
+        assert_eq!(m.request_recall(origin)("toolu_123", "Edit").as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn each_tool_id_can_recall_once_per_request() {
+        let m = ToolMemory::new(3, 1000);
+        m.remember(PEER, "toolu_123".into(), "Edit".into(), "{}".into());
+        let recall = m.request_recall(PEER);
+        assert_eq!(recall("toolu_123", "Other"), None);
+        assert_eq!(recall("toolu_123", "Edit").as_deref(), Some("{}"));
+        assert_eq!(recall("toolu_123", "Edit"), None);
+        assert_eq!(m.request_recall(PEER)("toolu_123", "Edit").as_deref(), Some("{}"));
+    }
+
+    #[test]
     fn tool_memory_is_bounded() {
         let m = ToolMemory::new(3, 1000);
         for i in 0..4 {
-            m.remember(format!("t{i}"), "f".into(), format!("{{\"i\": {i}}}"));
+            m.remember(PEER, format!("t{i}"), "f".into(), format!("{{\"i\": {i}}}"));
         }
-        assert_eq!(m.recall("t0", "f"), None, "the oldest is forgotten beyond max_calls");
-        assert_eq!(m.recall("t3", "f").as_deref(), Some("{\"i\": 3}"));
-        assert_eq!(m.recall("t3", "g"), None, "a call to another tool is not this one");
-        m.remember("big".into(), "f".into(), "x".repeat(990));
-        assert_eq!((m.recall("t1", "f"), m.recall("t2", "f"), m.recall("t3", "f")), (None, None, None), "beyond max_bytes the oldest go");
-        assert!(m.recall("big", "f").is_some());
-        m.remember("big".into(), "f".into(), "{}".into());
-        assert_eq!(m.recall("big", "f").as_deref(), Some("{}"));
+        assert_eq!(m.recall(PEER, "t0", "f"), None, "the oldest is forgotten beyond max_calls");
+        assert_eq!(m.recall(PEER, "t3", "f").as_deref(), Some("{\"i\": 3}"));
+        assert_eq!(m.recall(PEER, "t3", "g"), None, "a call to another tool is not this one");
+        m.remember(PEER, "big".into(), "f".into(), "x".repeat(990));
+        assert_eq!((m.recall(PEER, "t1", "f"), m.recall(PEER, "t2", "f"), m.recall(PEER, "t3", "f")), (None, None, None), "beyond max_bytes the oldest go");
+        assert!(m.recall(PEER, "big", "f").is_some());
+        m.remember(PEER, "big".into(), "f".into(), "{}".into());
+        assert_eq!(m.recall(PEER, "big", "f").as_deref(), Some("{}"));
     }
 
     fn end(finish: Finish, stop: Option<&str>) -> End {
