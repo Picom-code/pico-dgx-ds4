@@ -86,7 +86,8 @@ def exercise(port, peer, reader, token):
             "request_decode_seconds_sum", "request_decode_seconds_count"))
 
     generation = "generation_tokens_total"
-    start = wait_for_samples(lambda samples: samples["requests_running"] == 0)
+    # /metrics answers before the frontend has read HELLO_ENGINE; max_context_tokens appears with it
+    start = wait_for_samples(lambda samples: samples["requests_running"] == 0 and "max_context_tokens" in samples)
     assert start[generation] == 0 and start["context_tokens"] == 0, start
     assert start["max_context_tokens"] == 4096, "the context window from HELLO_ENGINE"
     with ThreadPoolExecutor(1) as executor:
