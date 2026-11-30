@@ -77,7 +77,36 @@ struct CompletionMetrics {
     cached_tokens: u64,
     ttft: Duration,
     prefill: Duration,
+    /// engine time between receiving the submit and starting it (`Done.queue_us`): waiting for a slot
+    queue: Duration,
+    /// engine time from the first token to the end (`Done.decode_us`)
+    decode: Duration,
     count: u64,
+}
+
+/// A request's share of the `context_tokens` gauge: its prompt, plus each token the engine sends,
+/// held from the start until DONE or until the request is dropped, whichever comes first.
+struct ContextShare {
+    gauge: Arc<AtomicU64>,
+    held: u64,
+}
+
+impl ContextShare {
+    fn new(gauge: &Arc<AtomicU64>, prompt: usize) -> ContextShare {
+        gauge.fetch_add(prompt as u64, Ordering::Relaxed);
+        ContextShare { gauge: gauge.clone(), held: prompt as u64 }
+    }
+
+    fn grow(&mut self, n: usize) {
+        self.gauge.fetch_add(n as u64, Ordering::Relaxed);
+        self.held += n as u64;
+    }
+}
+
+impl Drop for ContextShare {
+    fn drop(&mut self) {
+        self.gauge.fetch_sub(self.held, Ordering::Relaxed);
+    }
 }
 
 pub struct App {
@@ -91,6 +120,8 @@ pub struct App {
     think_end_id: Option<u32>,
     counter: AtomicU64,
     completion_metrics: Mutex<CompletionMetrics>,
+    /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
+    context_tokens: Arc<AtomicU64>,
 }
 
 impl App {
@@ -108,6 +139,7 @@ impl App {
             think_end_id,
             counter: AtomicU64::new(0),
             completion_metrics: Mutex::default(),
+            context_tokens: Arc::default(),
         })
     }
 
@@ -276,7 +308,8 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     let (running, waiting) = app.gate.load();
     let generated = app.engine.generation_tokens();
     let completed = *app.completion_metrics.lock().unwrap();
-    let body = format!(
+    let context = app.context_tokens.load(Ordering::Relaxed);
+    let mut body = format!(
         "# TYPE tensorfold:requests_running gauge\ntensorfold:requests_running {running}\n\
 # TYPE tensorfold:requests_waiting gauge\ntensorfold:requests_waiting {waiting}\n\
 # TYPE tensorfold:generation_tokens_total counter\ntensorfold:generation_tokens_total {generated}\n\
@@ -285,14 +318,31 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
 # TYPE tensorfold:time_to_first_token_seconds summary\ntensorfold:time_to_first_token_seconds_sum {}\n\
 tensorfold:time_to_first_token_seconds_count {}\n\
 # TYPE tensorfold:request_prefill_seconds summary\ntensorfold:request_prefill_seconds_sum {}\n\
-tensorfold:request_prefill_seconds_count {}\n",
+tensorfold:request_prefill_seconds_count {}\n\
+# TYPE tensorfold:request_queue_seconds summary\ntensorfold:request_queue_seconds_sum {}\n\
+tensorfold:request_queue_seconds_count {}\n\
+# TYPE tensorfold:request_decode_seconds summary\ntensorfold:request_decode_seconds_sum {}\n\
+tensorfold:request_decode_seconds_count {}\n\
+# TYPE tensorfold:context_tokens gauge\ntensorfold:context_tokens {context}\n",
         completed.prompt_tokens,
         completed.cached_tokens,
         completed.ttft.as_secs_f64(),
         completed.count,
         completed.prefill.as_secs_f64(),
         completed.count,
+        completed.queue.as_secs_f64(),
+        completed.count,
+        completed.decode.as_secs_f64(),
+        completed.count,
     );
+    // the context window from the engine's HELLO: absent while it is not connected, so a scraper
+    // shows no value rather than a zero denominator
+    if let Some(info) = app.engine.info() {
+        body.push_str(&format!(
+            "# TYPE tensorfold:max_context_tokens gauge\ntensorfold:max_context_tokens {}\n",
+            info.max_context
+        ));
+    }
     (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], body).into_response()
 }
 
@@ -720,6 +770,8 @@ struct Gen {
     received_at: Instant,
     t0: Instant,
     first_token: Option<Instant>,
+    /// this request in the `context_tokens` gauge until DONE (or until it is dropped)
+    context: Option<ContextShare>,
 }
 
 impl Gen {
@@ -735,6 +787,9 @@ impl Gen {
                 EngineEvent::Tokens(t) => {
                     if !t.ids.is_empty() {
                         self.first_token.get_or_insert_with(Instant::now);
+                    }
+                    if let Some(c) = &mut self.context {
+                        c.grow(t.ids.len());
                     }
                     for &id in &t.ids {
                         self.ids.push(id);
@@ -779,6 +834,8 @@ impl Gen {
                 }
                 EngineEvent::Done(d) => {
                     self.done = true;
+                    // the engine is done with it: its tokens leave the in-flight context now
+                    self.context.take();
                     if d.reason == DoneReason::Error {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
@@ -814,6 +871,8 @@ impl Gen {
                         completed.cached_tokens += u64::from(usage.cached).min(prompt);
                         completed.ttft += first_token - self.received_at;
                         completed.prefill += Duration::from_micros(d.prefill_us);
+                        completed.queue += Duration::from_micros(d.queue_us);
+                        completed.decode += Duration::from_micros(d.decode_us);
                         completed.count += 1;
                     }
                     if let Some(dir) = &self.app.cfg.dump_dir {
@@ -952,6 +1011,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -
         req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
+        context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         rx,
         stop_ids,
@@ -1033,6 +1093,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
+        context: Some(ContextShare::new(&app.context_tokens, ids.len())),
         prompt_ids: ids,
         rx,
         stop_ids,
@@ -1231,6 +1292,20 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, received_a
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn context_share_holds_prompt_and_tokens_until_dropped() {
+        let gauge = Arc::new(AtomicU64::new(0));
+        let mut a = ContextShare::new(&gauge, 10);
+        let b = ContextShare::new(&gauge, 5);
+        a.grow(3);
+        assert_eq!(gauge.load(Ordering::Relaxed), 18);
+        drop(b);
+        assert_eq!(gauge.load(Ordering::Relaxed), 13, "a request leaves exactly its own share");
+        let mut slot = Some(a);
+        slot.take();
+        assert_eq!(gauge.load(Ordering::Relaxed), 0, "taking the share at DONE releases it");
+    }
 
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {

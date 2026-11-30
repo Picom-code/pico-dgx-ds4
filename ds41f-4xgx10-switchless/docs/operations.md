@@ -69,14 +69,26 @@ collector already reads the `tensorfold:` series.
 | `prompt_tokens_cached_total` | Counter | Reused KV prefix within those prompts |
 | `time_to_first_token_seconds_sum`, `_count` | Summary | Time from the chat handler to the first model token for those requests |
 | `request_prefill_seconds_sum`, `_count` | Summary | Prefill time for those requests, reported by the engine in `Done.prefill_us` |
+| `request_queue_seconds_sum`, `_count` | Summary | Engine time between receiving those requests and starting them (`Done.queue_us`): waiting for a slot, or for an earlier turn of the same session |
+| `request_decode_seconds_sum`, `_count` | Summary | Engine time from the first token to the end of those requests (`Done.decode_us`) |
+| `context_tokens` | Gauge | Prompt plus tokens received so far, summed over the requests in flight; a request leaves it at `DONE` or when its client goes away |
+| `max_context_tokens` | Gauge | The engine's context window from its `HELLO`; absent while the engine is not connected |
 
 Use consecutive successful scrapes of the same process. Divide the generation
 counter delta by elapsed wall time for windowed decode tokens per second.
 Subtract the cached delta from the prompt delta for computed prefill tokens.
 Divide that difference by the engine prefill time delta for prefill tokens
 per second, or divide the cached delta by the prompt delta for the reuse
-fraction. Divide the TTFT sum delta by its count delta for mean TTFT. Leave
-ratios unavailable when the denominator is zero.
+fraction. Divide the TTFT sum delta by its count delta for mean TTFT, and the
+queue sum delta by its count delta for the mean engine wait. Leave ratios
+unavailable when the denominator is zero.
+
+The prefill, queue and decode times are wall-clock per request, as the engine
+measured them. At one stream the prefill rate is the ring's prefill speed; with
+several streams a prefill may pause for others, so the rate reads as per-request
+latency rather than ring throughput. `context_tokens` counts a prompt in full,
+reused prefix included: it is the context the requests in flight hold, not the
+KV the engine allocated, and not the sessions it keeps between requests.
 
 A `dsfront` restart resets these counters. After a decreasing counter or
 a known restart, use the next scrape as a fresh baseline before deriving a

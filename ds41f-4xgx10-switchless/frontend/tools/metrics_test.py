@@ -81,24 +81,30 @@ def exercise(port, peer, reader, token):
     def completed(samples):
         return tuple(samples[name] for name in (
             "prompt_tokens_total", "prompt_tokens_cached_total", "request_prefill_seconds_sum",
-            "request_prefill_seconds_count", "time_to_first_token_seconds_count"))
+            "request_prefill_seconds_count", "time_to_first_token_seconds_count",
+            "request_queue_seconds_sum", "request_queue_seconds_count",
+            "request_decode_seconds_sum", "request_decode_seconds_count"))
 
     generation = "generation_tokens_total"
     start = wait_for_samples(lambda samples: samples["requests_running"] == 0)
-    assert start[generation] == 0, start
+    assert start[generation] == 0 and start["context_tokens"] == 0, start
+    assert start["max_context_tokens"] == 4096, "the context window from HELLO_ENGINE"
     with ThreadPoolExecutor(1) as executor:
         # Offsets and values come from the wire contract, independent of HTTP usage.
         good = executor.submit(chat, "known metrics")
         request, prompt = submit_frame(reader)
         assert prompt > 2
+        assert get_samples()["context_tokens"] == prompt, "a request holds its prompt from SUBMIT"
         time.sleep(0.1)  # Make frontend TTFT strictly larger than the scripted 70 ms prefill.
         tokens(request, [token])
+        wait_for_samples(lambda samples: samples["context_tokens"] == prompt + 1)
         # Report a different DONE prompt length to pin the exporter to SUBMIT.
         done(request, 0, prompt + 7, 2, 1, 70_000)
         status, body = good.result()
         assert status == 200 and body["usage"]["prompt_tokens"] == prompt, body
         samples = get_samples()
-        assert completed(samples) == (prompt, 2, 0.07, 1, 1), f"wire prompt, cache and prefill: {samples}"
+        assert completed(samples) == (prompt, 2, 0.07, 1, 1, 0.011, 1, 0.023, 1), f"wire prompt, cache and timings: {samples}"
+        assert samples["context_tokens"] == 0, f"DONE releases the request's context: {samples}"
         assert samples[generation] == 1 and samples["time_to_first_token_seconds_sum"] > 0.07, samples
 
         for name, ids, reason, expected_status in (
@@ -122,7 +128,7 @@ def exercise(port, peer, reader, token):
         done(request, 1, length, length + 5, 1, 0)
         assert clamped.result()[0] == 200
         samples = get_samples()
-        assert completed(samples) == (prompt + length, 2 + length, 0.07, 2, 2), f"cached prefix clamp: {samples}"
+        assert completed(samples) == (prompt + length, 2 + length, 0.07, 2, 2, 0.022, 2, 0.046, 2), f"cached prefix clamp: {samples}"
 
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as client:
         post(client, "abandoned stream", stream=True)
@@ -156,7 +162,8 @@ def exercise(port, peer, reader, token):
     assert after[generation] == samples[generation] + sent + 4, f"all late token IDs must count: {after}"
     assert completed(after) == completed(samples), f"disconnect must not enter the completed cohort: {after}"
     assert after["time_to_first_token_seconds_sum"] == samples["time_to_first_token_seconds_sum"], after
-    print("Exact rank-zero prompt, cache, prefill, completion exclusions and post-disconnect tokens passed.")
+    assert after["context_tokens"] == 0, f"a dropped request releases its context: {after}"
+    print("Exact rank-zero prompt, cache, prefill, queue, decode, context, completion exclusions and post-disconnect tokens passed.")
 
 
 def main(binary, tokenizer):

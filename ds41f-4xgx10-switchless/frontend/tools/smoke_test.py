@@ -63,6 +63,10 @@ def metrics():
             "# TYPE tensorfold:prompt_tokens_cached_total counter",
             "# TYPE tensorfold:time_to_first_token_seconds summary",
             "# TYPE tensorfold:request_prefill_seconds summary",
+            "# TYPE tensorfold:request_queue_seconds summary",
+            "# TYPE tensorfold:request_decode_seconds summary",
+            "# TYPE tensorfold:context_tokens gauge",
+            "# TYPE tensorfold:max_context_tokens gauge",
         }, f"unexpected Prometheus types: {types}"
         return {name.removeprefix("tensorfold:"): float(value)
                 for line in lines if line.startswith("tensorfold:")
@@ -80,6 +84,10 @@ def check_metrics(before, usage, case, *, all_tokens_visible=False):
           and delta["request_prefill_seconds_count"] == delta["time_to_first_token_seconds_count"] == 1
           and 0 < delta["request_prefill_seconds_sum"] <= delta["time_to_first_token_seconds_sum"],
           f"{case} contributes one completed-request sample")
+    check(delta["request_queue_seconds_count"] == delta["request_decode_seconds_count"] == 1
+          and after["request_queue_seconds_sum"] >= 0 and after["request_decode_seconds_sum"] >= 0
+          and after["context_tokens"] == 0 and after["max_context_tokens"] > 0,
+          f"{case} adds engine queue and decode samples and releases its context")
     generated = delta["generation_tokens_total"]
     visible = usage["completion_tokens"]
     check(generated == visible if all_tokens_visible else generated >= visible,
