@@ -1,4 +1,4 @@
-//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health.
+//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions, /health, and /metrics.
 //!
 //! Requests are rendered with the publisher's chat encoding the way the kit's SGLang does it (tools
 //! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
@@ -70,6 +70,45 @@ pub struct ServerConfig {
 /// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
 
+/// Scrapes read completed-request counters together so their deltas cover the same requests.
+#[derive(Clone, Copy, Default)]
+struct CompletionMetrics {
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    ttft: Duration,
+    prefill: Duration,
+    /// engine time between receiving the submit and starting it (`Done.queue_us`): waiting for a slot
+    queue: Duration,
+    /// engine time from the first token to the end (`Done.decode_us`)
+    decode: Duration,
+    count: u64,
+}
+
+/// A request's share of the `context_tokens` gauge: its prompt, plus each token the engine sends,
+/// held from the start until DONE or until the request is dropped, whichever comes first.
+struct ContextShare {
+    gauge: Arc<AtomicU64>,
+    held: u64,
+}
+
+impl ContextShare {
+    fn new(gauge: &Arc<AtomicU64>, prompt: usize) -> ContextShare {
+        gauge.fetch_add(prompt as u64, Ordering::Relaxed);
+        ContextShare { gauge: gauge.clone(), held: prompt as u64 }
+    }
+
+    fn grow(&mut self, n: usize) {
+        self.gauge.fetch_add(n as u64, Ordering::Relaxed);
+        self.held += n as u64;
+    }
+}
+
+impl Drop for ContextShare {
+    fn drop(&mut self) {
+        self.gauge.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
 pub struct App {
     pub cfg: ServerConfig,
     pub tok: Arc<Tokenizer>,
@@ -80,6 +119,9 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    completion_metrics: Mutex<CompletionMetrics>,
+    /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
+    context_tokens: Arc<AtomicU64>,
 }
 
 impl App {
@@ -87,7 +129,18 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        Arc::new(App {
+            cfg,
+            tok,
+            engine,
+            gate,
+            image_rows,
+            sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
+            think_end_id,
+            counter: AtomicU64::new(0),
+            completion_metrics: Mutex::default(),
+            context_tokens: Arc::default(),
+        })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -128,7 +181,11 @@ impl App {
 
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    let routes = Router::new().route("/health", get(health)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
+    let routes = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat));
     body_limit(routes, max_body).with_state(app)
 }
 
@@ -244,6 +301,49 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "engine not connected\n").into_response()
     }
+}
+
+/// Prometheus exposition with the TensorFold names consumed by sparkDash.
+async fn metrics(State(app): State<Arc<App>>) -> Response {
+    let (running, waiting) = app.gate.load();
+    let generated = app.engine.generation_tokens();
+    let completed = *app.completion_metrics.lock().unwrap();
+    let context = app.context_tokens.load(Ordering::Relaxed);
+    let mut body = format!(
+        "# TYPE tensorfold:requests_running gauge\ntensorfold:requests_running {running}\n\
+# TYPE tensorfold:requests_waiting gauge\ntensorfold:requests_waiting {waiting}\n\
+# TYPE tensorfold:generation_tokens_total counter\ntensorfold:generation_tokens_total {generated}\n\
+# TYPE tensorfold:prompt_tokens_total counter\ntensorfold:prompt_tokens_total {}\n\
+# TYPE tensorfold:prompt_tokens_cached_total counter\ntensorfold:prompt_tokens_cached_total {}\n\
+# TYPE tensorfold:time_to_first_token_seconds summary\ntensorfold:time_to_first_token_seconds_sum {}\n\
+tensorfold:time_to_first_token_seconds_count {}\n\
+# TYPE tensorfold:request_prefill_seconds summary\ntensorfold:request_prefill_seconds_sum {}\n\
+tensorfold:request_prefill_seconds_count {}\n\
+# TYPE tensorfold:request_queue_seconds summary\ntensorfold:request_queue_seconds_sum {}\n\
+tensorfold:request_queue_seconds_count {}\n\
+# TYPE tensorfold:request_decode_seconds summary\ntensorfold:request_decode_seconds_sum {}\n\
+tensorfold:request_decode_seconds_count {}\n\
+# TYPE tensorfold:context_tokens gauge\ntensorfold:context_tokens {context}\n",
+        completed.prompt_tokens,
+        completed.cached_tokens,
+        completed.ttft.as_secs_f64(),
+        completed.count,
+        completed.prefill.as_secs_f64(),
+        completed.count,
+        completed.queue.as_secs_f64(),
+        completed.count,
+        completed.decode.as_secs_f64(),
+        completed.count,
+    );
+    // the context window from the engine's HELLO: absent while it is not connected, so a scraper
+    // shows no value rather than a zero denominator
+    if let Some(info) = app.engine.info() {
+        body.push_str(&format!(
+            "# TYPE tensorfold:max_context_tokens gauge\ntensorfold:max_context_tokens {}\n",
+            info.max_context
+        ));
+    }
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], body).into_response()
 }
 
 async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -667,8 +767,11 @@ struct Gen {
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
     done: bool,
+    received_at: Instant,
     t0: Instant,
     first_token: Option<Instant>,
+    /// this request in the `context_tokens` gauge until DONE (or until it is dropped)
+    context: Option<ContextShare>,
 }
 
 impl Gen {
@@ -682,7 +785,12 @@ impl Gen {
             };
             match ev {
                 EngineEvent::Tokens(t) => {
-                    self.first_token.get_or_insert_with(Instant::now);
+                    if !t.ids.is_empty() {
+                        self.first_token.get_or_insert_with(Instant::now);
+                    }
+                    if let Some(c) = &mut self.context {
+                        c.grow(t.ids.len());
+                    }
                     for &id in &t.ids {
                         self.ids.push(id);
                         if self.stopped.is_some() {
@@ -726,6 +834,8 @@ impl Gen {
                 }
                 EngineEvent::Done(d) => {
                     self.done = true;
+                    // the engine is done with it: its tokens leave the in-flight context now
+                    self.context.take();
                     if d.reason == DoneReason::Error {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
@@ -754,6 +864,17 @@ impl Gen {
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
+                    if let Some(first_token) = self.first_token {
+                        let mut completed = self.app.completion_metrics.lock().unwrap();
+                        let prompt = usage.prompt as u64;
+                        completed.prompt_tokens += prompt;
+                        completed.cached_tokens += u64::from(usage.cached).min(prompt);
+                        completed.ttft += first_token - self.received_at;
+                        completed.prefill += Duration::from_micros(d.prefill_us);
+                        completed.queue += Duration::from_micros(d.queue_us);
+                        completed.decode += Duration::from_micros(d.decode_us);
+                        completed.count += 1;
+                    }
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -807,13 +928,13 @@ impl Drop for Gen {
     }
 }
 
-async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
+async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
     if !p.images.is_empty() {
-        return start_images(app, p, pass, info).await;
+        return start_images(app, p, pass, info, received_at).await;
     }
     let (plan, released, prediction) = {
         let app2 = app.clone();
@@ -890,6 +1011,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
+        context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         rx,
         stop_ids,
@@ -902,6 +1024,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         gen_ends: Vec::new(),
         stopped: None,
         done: false,
+        received_at,
         t0: Instant::now(),
         first_token: None,
     })
@@ -910,7 +1033,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
 /// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
 /// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
 /// never sees, so text requests' prefix reuse is untouched.
-async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
+async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
@@ -970,6 +1093,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
+        context: Some(ContextShare::new(&app.context_tokens, ids.len())),
         prompt_ids: ids,
         rx,
         stop_ids,
@@ -982,12 +1106,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_ends: Vec::new(),
         stopped: None,
         done: false,
+        received_at,
         t0: Instant::now(),
         first_token: None,
     })
 }
 
 async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let received_at = Instant::now();
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
@@ -1015,7 +1141,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
     // 503 and Retry-After.
     if p.stream && !app.gate.open(app.engine.info().is_some()) {
-        return stream(app, p, req, None);
+        return stream(app, p, req, None, received_at);
     }
     let pass = match app.gate.enter(&app.engine).await {
         Ok(pass) => pass,
@@ -1026,9 +1152,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         }
     };
     if p.stream {
-        return stream(app, p, req, Some(pass));
+        return stream(app, p, req, Some(pass), received_at);
     }
-    let mut gen = match start(&app, &p, pass).await {
+    let mut gen = match start(&app, &p, pass, received_at).await {
         Ok(g) => g,
         Err(e) => return e.response(),
     };
@@ -1081,7 +1207,7 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
-fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
+fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, received_at: Instant) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
         let last = |e: ApiError| {
@@ -1108,7 +1234,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass).await {
+        let mut gen = match start(&app, &p, pass, received_at).await {
             Ok(g) => g,
             Err(e) => return last(e).await,
         };
@@ -1166,6 +1292,20 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn context_share_holds_prompt_and_tokens_until_dropped() {
+        let gauge = Arc::new(AtomicU64::new(0));
+        let mut a = ContextShare::new(&gauge, 10);
+        let b = ContextShare::new(&gauge, 5);
+        a.grow(3);
+        assert_eq!(gauge.load(Ordering::Relaxed), 18);
+        drop(b);
+        assert_eq!(gauge.load(Ordering::Relaxed), 13, "a request leaves exactly its own share");
+        let mut slot = Some(a);
+        slot.take();
+        assert_eq!(gauge.load(Ordering::Relaxed), 0, "taking the share at DONE releases it");
+    }
 
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {
