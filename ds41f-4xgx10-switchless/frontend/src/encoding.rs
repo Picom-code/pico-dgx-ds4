@@ -47,9 +47,12 @@ pub const DEFAULT_EFFORT_NAME: &str = "high";
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Encoding {
     /// `deepseek-ai/DeepSeek-V4.1-Flash` @ fb2764a5 (ref/encoding), and its uncensored variant.
-    #[default]
     V41,
-    /// `deepseek-ai/DeepSeek-V4.1-Flash-1017` @ 1bae0e10 (ref/encoding-1017).
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1017` @ 1bae0e10 (ref/encoding-1017). The default since
+    /// 2026-12-01 (dakeldani fork): our lane has served the 1017 pin since 2026-10-18 and
+    /// `dsfront enccheck` measured 0 mismatches over 6,305 encode / 4,009 parse cases against
+    /// the checkpoint's own encoding.py, so the fork ships the tested variant as the default.
+    #[default]
     V41_1017,
 }
 
