@@ -127,6 +127,7 @@
 #include "engram/engram.h"
 #include "model/model.h"
 #include "server/cmd.h"
+#include "server/durable_config.h"
 #include "server/golden.h"
 #include "server/serve.h"
 #include "weights/loader.h"
@@ -743,6 +744,25 @@ int main(int argc, char** argv) {
       std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
   }
+  durable::Config durable_images;
+  if (a.mode == "serve") try {
+    durable_images = durable::configure(m, ring, a.rank, disk_dir, disk_tag,
+        [&] { return run_id(a); }, [&] { return !in_git_tree(disk_dir); });
+  } catch (const std::exception& e) { die("ordinary durable startup refused: %s", e.what()); }
+  if (durable_images.workspace) {
+    const size_t margin = static_cast<size_t>(a.session_margin_gib * 1073741824.0);
+    const size_t cache = a.no_engram ? 0 : static_cast<size_t>(a.engram_cache_mib) << 20;
+    const bool reserved = durable::reserve_workspace(m, ring, [&] {
+      size_t device = 0, total = 0;
+      if (cudaMemGetInfo(&device, &total) != cudaSuccess) return size_t{0};
+      const size_t host = mem_available();
+      if (device <= margin || host <= margin || host - margin <= cache) return size_t{0};
+      return std::min(device - margin, host - margin - cache);
+    });
+    if (a.rank == 0)
+      std::printf("ordinary durable fixed workspace: %zu MiB per rank\n",
+                  reserved ? m.state_durable_workspace_bound() >> 20 : size_t{0});
+  }
   ring.barrier();
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
@@ -757,6 +777,9 @@ int main(int argc, char** argv) {
   if (a.mode == "serve") {
     ServeOptions so;
     so.socket = a.socket;
+    so.durable_image_dir = durable_images.directory;
+    so.durable_image_namespace = durable_images.namespace_id;
+    so.durable_image_bytes = durable_images.bytes;
     so.max_ctx = a.max_ctx;
     so.prefill_rows = a.prefill_rows;
     so.small_rows = a.small_rows;
