@@ -149,12 +149,14 @@ inline bool durable_prune(model::Model& m, comm::Ring& ring, const std::vector<u
 model::Ctl to_ctl(const Cmd& c);
 // Caller supplies a fresh globally unused handle for load. A false vote never
 // publishes a partial generation or frees any preexisting handle.
-bool run_durable(model::Model& m, comm::Ring& ring, const Cmd& c);
+bool run_durable(model::Model& m, comm::Ring& ring, const Cmd& c,
+                 durable::LoadVotes* refusals = nullptr);
 inline bool durable_state(model::Model& m, comm::Ring& ring, int32_t op, int h,
-                          uint64_t generation, int snap = 0, bool encoder_only = false) {
+                          uint64_t generation, int snap = 0, bool encoder_only = false,
+                          durable::LoadVotes* refusals = nullptr) {
   Cmd c{}; c.op = op; c.handle = h; c.durable_generation = generation;
   c.pos0 = snap; c.durable_encoder_only = encoder_only;
-  bcast(ring, c); apply_ops(m, c); return run_durable(m, ring, c);
+  bcast(ring, c); apply_ops(m, c); return run_durable(m, ring, c, refusals);
 }
 
 

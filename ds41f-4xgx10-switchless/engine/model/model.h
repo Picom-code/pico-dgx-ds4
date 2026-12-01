@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "model/durable_load_result.h"
+
 #include "comm/ring.h"
 #include "engram/engram.h"
 #include "model/config.h"
@@ -299,6 +301,9 @@ class Model {
   // and skips what still does not fit: a snapshot not taken, pages saved only as far as they go.
   // state_evicted() returns the sessions evicted since it was last called.
   void state_reserve(size_t bytes);
+  size_t state_durable_workspace_bound() const;
+  bool state_reserve_durable_workspace(size_t bytes);
+  void state_release_durable_workspace();
   size_t state_capacity() const;
   void state_pin(const std::vector<int>& h);
   std::vector<int> state_evicted();
@@ -333,9 +338,10 @@ class Model {
   // The ordinary checkpoint tier is independent of live spill. Save copies resident state;
   // load reserves a fresh handle without evicting incumbent state. Drop removes only the disk copy.
   void state_durable_config(const std::string& base, size_t bytes, uint64_t run_id);
+  size_t state_durable_file_bound(int snap) const;
   void state_mark_ordinary_durable(int h);
   bool state_durable_save(int h, uint64_t generation, int snap, bool encoder_only);
-  bool state_durable_load(int h, uint64_t generation, int snap, bool encoder_only);
+  DurableLoadResult state_durable_load(int h, uint64_t generation, int snap, bool encoder_only);
   void state_durable_drop(uint64_t generation);
   bool state_durable_prune(const std::vector<uint64_t>& committed);
   uint64_t state_kept() const;              // the gen whose sessions this run's store holds (0: none)
@@ -350,6 +356,7 @@ class Model {
     int end_pos = -1;        // the end snapshot's position (-1: none)
     std::vector<int> snaps;  // window snapshot positions, ascending
     size_t bytes = 0;        // in the store's device pool
+    size_t window_bytes = 0; // rounded device memory per window snapshot
     bool on_disk = false;    // spilled: its blocks are in the disk tier (disk_bytes), none in the pool
     size_t disk_bytes = 0;
   };

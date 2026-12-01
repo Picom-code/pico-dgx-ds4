@@ -165,27 +165,67 @@ class Index {
     return best;
   }
 
-  bool publish(CheckpointId id, const std::vector<int32_t>& prompt, const Images& images, size_t prefix_tokens,
-               uint64_t checkpoint_bytes, uint64_t now, int snap, bool encoder_only) {
+  // Establish index and rank-store room only after the entire publication fits.
+  std::optional<size_t> reserve_publish(CheckpointId id, const std::vector<int32_t>& prompt,
+                                       const Images& images, size_t prefix_tokens,
+                                       uint64_t checkpoint_bytes, uint64_t now, int snap) {
     if (!enabled() || !id || !now || contains(id) || prefix_tokens > kMaxTokens || snap < 1 ||
-        size_t(snap & ~1) != prefix_tokens || size_t(snap) > prompt.size() || !valid_layout(prompt, images)) return false;
+        size_t(snap & ~1) != prefix_tokens || size_t(snap) > prompt.size() ||
+        !valid_layout(prompt, images)) return {};
     const auto count = prefix_images(images, prefix_tokens);
     if (!count || !*count || (size_t(snap) > prefix_tokens && *count < images.size() &&
-                              images[*count].start == prefix_tokens)) return false;
+                              images[*count].start == prefix_tokens)) return {};
     const auto charge = cost(checkpoint_bytes, prefix_tokens, *count);
-    if (!charge || *charge > limits_.bytes || !valid_tokens(prompt.begin(), prompt.begin() + prefix_tokens)) return false;
+    if (!charge || *charge > limits_.bytes ||
+        !valid_tokens(prompt.begin(), prompt.begin() + prefix_tokens)) return {};
     prune(now);
-    if (!enabled()) return false;
+    if (!enabled()) return {};
     while (!room_for(checkpoint_bytes, prefix_tokens, *count))
-      if (!evict_oldest()) return false;
+      if (!evict_oldest()) return {};
+    return count;
+  }
+
+  bool publish(CheckpointId id, const std::vector<int32_t>& prompt, const Images& images, size_t prefix_tokens,
+               uint64_t checkpoint_bytes, uint64_t now, int snap, bool encoder_only) {
+    const auto count = reserve_publish(id, prompt, images, prefix_tokens, checkpoint_bytes, now, snap);
+    if (!count) return false;
 
     Entry entry{id, {prompt.begin(), prompt.begin() + prefix_tokens}, {images.begin(), images.begin() + *count},
                 now, checkpoint_bytes, snap, encoder_only};
     const auto data = encode(entry);
     if (!publish_file(filename(id).c_str(), data.data(), data.size())) return disable();
     entries_.emplace(id, std::move(entry));
-    bytes_ += *charge;
+    bytes_ += *cost(checkpoint_bytes, prefix_tokens, *count);
     return true;
+  }
+
+  // After publishing a deeper checkpoint on a growing conversation chain, prune
+  // redundant shorter exact-prefix ancestors (keeping at most one far-back anchor
+  // >= 65536 tokens earlier) so one active chat cannot fill the durable disk cap.
+  void prune_superseded_ancestors(CheckpointId keep_id, const std::vector<int32_t>& prompt,
+                                  const Images& images, size_t prefix_tokens) {
+    if (!enabled() || prefix_tokens > prompt.size()) return;
+    std::vector<std::pair<size_t, CheckpointId>> ancestors;
+    for (const auto& [id, entry] : entries_) {
+      if (id == keep_id) continue;
+      const size_t q = entry.tokens.size();
+      if (q >= prefix_tokens) continue;
+      const auto count = prefix_images(images, q);
+      if (!count || *count != entry.images.size()) continue;
+      if (!std::equal(entry.images.begin(), entry.images.end(), images.begin())) continue;
+      if (!std::equal(entry.tokens.begin(), entry.tokens.end(), prompt.begin())) continue;
+      ancestors.emplace_back(q, id);
+    }
+    if (ancestors.empty()) return;
+    std::sort(ancestors.begin(), ancestors.end(), [](auto a, auto b) { return a.first > b.first; });
+    bool kept_anchor = false;
+    for (const auto& [q, id] : ancestors) {
+      if (!kept_anchor && prefix_tokens - q >= 65536) {
+        kept_anchor = true;
+        continue;
+      }
+      if (!erase(id)) return;
+    }
   }
 
   bool erase(CheckpointId id) {

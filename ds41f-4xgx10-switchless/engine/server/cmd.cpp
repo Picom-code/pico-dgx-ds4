@@ -97,8 +97,9 @@ void apply_state(model::Model& m, const StateOp& o) {
   }
 }
 
-bool run_durable(model::Model& m, comm::Ring& ring, const Cmd& c) {
-  return durable::run(m, ring, c.op, c.handle, c.durable_generation, c.pos0, c.durable_encoder_only != 0);
+bool run_durable(model::Model& m, comm::Ring& ring, const Cmd& c, durable::LoadVotes* refusals) {
+  return durable::run(m, ring, c.op, c.handle, c.durable_generation, c.pos0, c.durable_encoder_only != 0,
+                      refusals);
 }
 
 void apply_ops(model::Model& m, const Cmd& c) {

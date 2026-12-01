@@ -2,6 +2,8 @@
 // The head index is the commit record. Each rank owns its own immutable payload.
 #pragma once
 
+#include <algorithm>
+
 #include "server/serve.h"
 #include "server/durable_image_index.h"
 
@@ -36,11 +38,19 @@ class DurableImages {
       dispose_evicted(m, ring);
       if (!e || next_handle == INT_MAX) break;
       Hit hit{next_handle++, static_cast<int>(e->tokens.size()), e->snap, e->encoder_only};
-      if (durable_state(m, ring, kCmdDurableLoad, hit.h, e->id, hit.snap, hit.encoder_only)) {
+      durable::LoadVotes refusals;
+      refusals.fill(durable::LoadResult::Precondition);
+      if (durable_state(m, ring, kCmdDurableLoad, hit.h, e->id, hit.snap, hit.encoder_only, &refusals)) {
         failed_.erase(e->id);
         return hit;
       }
-      failed_.insert(e->id);
+      // Transient pool headroom or fragmentation refusals must not permanently
+      // blacklist a valid checkpoint for later turns.
+      const bool pool_only = std::all_of(refusals.begin(), refusals.end(), [](auto result) {
+        using Result = durable::LoadResult;
+        return result == Result::Ok || result == Result::PoolHeadroom || result == Result::PoolFragmentation;
+      });
+      if (!pool_only) failed_.insert(e->id);
       tried.insert(e->id);
     }
     return {};
@@ -57,19 +67,17 @@ class DurableImages {
     const auto* same = index_.find(tokens, *images, now, true, failed_);
     dispose_evicted(m, ring);
     if (same && same->tokens.size() >= pos) return;
-    // Upper bound from the rounded device allocation including snapshots. Actual
-    // disk allocation is independently enforced by each rank at write time.
-    const size_t bytes = m.state_info(handle).bytes + 4096;
+    const size_t bytes = m.state_durable_file_bound(snap);
     if (!bytes || bytes > budget) return;
-    while (index_.size() && (index_.size() >= 128 || index_.bytes() > budget - bytes)) {
-      auto before = index_.size();
-      index_.evict_oldest();
-      if (index_.size() == before) return;
-    }
+    const auto reserved = index_.reserve_publish(id, tokens, *images, pos, bytes, now, snap);
     dispose_evicted(m, ring);
+    if (!reserved) return;
     if (!durable_state(m, ring, kCmdDurableSave, handle, id, snap, encoder_only)) return;
-    if (!index_.publish(id, tokens, *images, pos, bytes, now, snap, encoder_only))
+    if (!index_.publish(id, tokens, *images, pos, bytes, now, snap, encoder_only)) {
       durable_state(m, ring, kCmdDurableDrop, 0, id);
+    } else {
+      index_.prune_superseded_ancestors(id, tokens, *images, pos);
+    }
     dispose_evicted(m, ring);
   }
 

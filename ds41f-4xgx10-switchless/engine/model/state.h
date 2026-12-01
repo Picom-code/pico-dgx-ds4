@@ -103,6 +103,9 @@ struct Store {
   uint64_t clock = 0;
   std::vector<int> pinned;   // the sessions the current command uses: never evicted during it
   std::vector<int> evicted;  // sessions evicted to make room, since rank 0's server last asked
+  uint8_t* durable_workspace = nullptr;
+  size_t durable_workspace_bytes = 0;
+  int durable_workspace_handle = 0;
   Sess& use(int h) {         // session h (made if new), used now
     Sess& s = sess[h];
     s.used = ++clock;

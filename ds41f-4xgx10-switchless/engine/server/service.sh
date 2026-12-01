@@ -236,6 +236,12 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     durable_env+=" DSGB10_ORDINARY_IMAGE_DURABLE_BYTES=$DSGB10_ORDINARY_IMAGE_DURABLE_BYTES"
     durable_env+=" DSGB10_ORDINARY_IMAGE_ASSETS_EPOCH=$DSGB10_ORDINARY_IMAGE_ASSETS_EPOCH"
   fi
+  case ${DSGB10_ORDINARY_IMAGE_FIXED_WORKSPACE:-0} in
+    0) ;;
+    1) [[ -n $durable_env ]] || return 1
+       durable_env+=" DSGB10_ORDINARY_IMAGE_FIXED_WORKSPACE=1" ;;
+    *) return 1 ;;
+  esac
   ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
   r=1
   for w in "${WS[@]}"; do

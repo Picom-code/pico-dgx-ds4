@@ -17,7 +17,9 @@ struct Collective {
 };
 struct Ring {
   Collective& all; int rank;
+  int calls = 0;
   void allgather_host(const void* mine, void* out, size_t size) {
+    ++calls;
     assert(size <= all.input[rank].size());
     std::memcpy(all.input[rank].data(), mine, size);
     all.barrier.arrive_and_wait();
@@ -29,7 +31,8 @@ struct Model {
   struct Info { int saved = 0; std::vector<int> snaps; };
   std::map<int, Info> handles;
   std::set<uint64_t> files;
-  bool fail_save = false, fail_load = false, bad_snapshot = false;
+  bool fail_save = false, bad_snapshot = false;
+  durable::LoadResult load_result = durable::LoadResult::Ok;
   int saves = 0, loads = 0, frees = 0, drops = 0, configured = 0, received_snap = 0;
   bool encoder_only = false; std::string base; uint64_t run_id = 0; size_t bytes = 0;
   Info state_info(int h) { const auto it = handles.find(h); return it == handles.end() ? Info{} : it->second; }
@@ -39,11 +42,13 @@ struct Model {
     if (fail_save || files.count(generation)) return false;
     files.insert(generation); return true;
   }
-  bool state_durable_load(int h, uint64_t generation, int snap, bool enc) {
+  durable::LoadResult state_durable_load(int h, uint64_t generation, int snap, bool enc) {
     received_snap = snap; encoder_only = enc;
     ++loads;
-    if (fail_load || !files.count(generation)) return false;
-    handles[h] = {128, bad_snapshot ? std::vector<int>{126} : std::vector<int>{128}}; return true;
+    if (load_result != durable::LoadResult::Ok) return load_result;
+    if (!files.count(generation)) return durable::LoadResult::FileOpenOrMetadata;
+    handles[h] = {128, bad_snapshot ? std::vector<int>{126} : std::vector<int>{128}};
+    return durable::LoadResult::Ok;
   }
   void state_free(int h) { ++frees; handles.erase(h); }
   void state_durable_drop(uint64_t generation) { ++drops; files.erase(generation); }
@@ -56,11 +61,17 @@ struct Model {
 struct Group {
   std::array<Model, 4> model;
   std::array<bool, 4> result{};
-  void run(int op, int h, uint64_t generation, int snap = 128, bool encoder = false) {
+  std::array<int, 4> collectives{};
+  durable::LoadVotes refusals{};
+  void run(int op, int h, uint64_t generation, int snap = 128, bool encoder = false, bool diagnostic = false) {
+    refusals.fill(durable::LoadResult::Ok);
     Collective all;
     std::array<std::thread, 4> threads;
     for (int rank = 0; rank < 4; ++rank) threads[rank] = std::thread([&, rank] {
-      Ring ring{all, rank}; result[rank] = durable::run(model[rank], ring, op, h, generation, snap, encoder);
+      Ring ring{all, rank};
+      result[rank] = durable::run(model[rank], ring, op, h, generation, snap, encoder,
+                                  (diagnostic && rank == 0) ? &refusals : nullptr);
+      collectives[rank] = ring.calls;
     });
     for (auto& thread : threads) thread.join();
   }
@@ -91,13 +102,65 @@ static void load_votes() {
   partial.model[3].bad_snapshot = true; partial.run(durable::load, 9, 33); partial.expect(false);
   for (const auto& m : partial.model) assert(m.handles.empty() && m.frees == 1 && m.files.count(33));
   Group failed; for (auto& m : failed.model) m.files.insert(35);
-  failed.model[2].fail_load = true; failed.run(durable::load, 9, 35); failed.expect(false);
+  failed.model[2].load_result = durable::LoadResult::PoolHeadroom; failed.run(durable::load, 9, 35); failed.expect(false);
   for (const auto& m : failed.model) assert(m.handles.empty() && m.frees == 1 && m.files.count(35));
   Group occupied; for (auto& m : occupied.model) m.files.insert(37);
   occupied.model[1].handles[9] = {64, {64}};
   occupied.run(durable::load, 9, 37); occupied.expect(false);
   for (int i = 0; i < 4; ++i) assert(occupied.model[i].loads == 0 && occupied.model[i].frees == 0 && occupied.model[i].handles.count(9) == (i == 1));
 }
+
+static void load_diagnostics() {
+  using R = durable::LoadResult;
+  constexpr uint64_t generation = 47;
+  for (const bool diagnostic : {false, true}) {
+    Group g;
+    for (auto& m : g.model) m.files.insert(generation);
+    g.model[0].load_result = R::PoolHeadroom;
+    g.model[1].load_result = R::PoolFragmentation;
+    g.model[2].load_result = R::FileReadOrBlockChecksum;
+    g.model[3].bad_snapshot = true;
+    g.run(durable::load, 9, generation, 128, false, diagnostic);
+    g.expect(false);
+    const durable::LoadVotes first{R::PoolHeadroom, R::PoolFragmentation,
+                                   R::FileReadOrBlockChecksum, R::SnapshotValidation};
+    const durable::LoadVotes unset{R::Ok, R::Ok, R::Ok, R::Ok};
+    assert(g.refusals == (diagnostic ? first : unset));
+    for (int i = 0; i < 4; ++i) {
+      assert(g.collectives[i] == 4);
+      assert(g.model[i].handles.empty() && g.model[i].files.count(generation));
+    }
+
+    g.model[0].load_result = R::FileOpenOrMetadata;
+    g.model[1].load_result = R::LayoutOrHeaderChecksum;
+    g.model[2].load_result = R::DeviceStaging;
+    g.model[3].bad_snapshot = false;
+    g.run(durable::load, 10, generation, 128, false, diagnostic);
+    g.expect(false);
+    const durable::LoadVotes second{R::FileOpenOrMetadata, R::LayoutOrHeaderChecksum, R::DeviceStaging, R::Ok};
+    assert(g.refusals == (diagnostic ? second : unset));
+
+    for (auto& m : g.model) m.load_result = R::Ok;
+    g.run(durable::load, 11, generation, 128, false, diagnostic);
+    g.expect(true);
+    assert(g.refusals == unset);
+    for (int i = 0; i < 4; ++i) {
+      assert(g.collectives[i] == 4 && g.model[i].handles.count(11) && g.model[i].files.count(generation));
+    }
+
+    g.model[2].handles[12] = {128, {128}};
+    g.run(durable::load, 12, generation, 128, false, diagnostic);
+    g.expect(false);
+    const durable::LoadVotes precondition{R::Ok, R::Ok, R::Precondition, R::Ok};
+    assert(g.refusals == (diagnostic ? precondition : unset));
+    for (int i = 0; i < 4; ++i) {
+      assert(g.collectives[i] == 2 && g.model[i].handles.count(12) == (i == 2));
+    }
+  }
+  assert(std::strcmp(durable::load_result_name(R::PoolHeadroom), "pool_headroom") == 0);
+  assert(std::strcmp(durable::load_result_name(R::PoolFragmentation), "pool_fragmentation") == 0);
+}
+
 static void refusal_and_drop() {
   Group g; g.warm(); g.run(durable::save, 7, 0); g.expect(false);
   g.run(durable::save, 7, 41, 127); g.expect(false);
@@ -157,4 +220,4 @@ static void config() {
   std::filesystem::remove_all(directory);
   unsetenv("DSGB10_ORDINARY_IMAGE_DURABLE"); unsetenv("DSGB10_ORDINARY_IMAGE_DURABLE_BYTES"); unsetenv("DSGB10_ORDINARY_IMAGE_ASSETS_EPOCH"); unsetenv("DSGB10_ORDINARY_IMAGE_PREFIX_CACHE");
 }
-int main() { save_votes(); load_votes(); refusal_and_drop(); prune_votes(); config(); }
+int main() { save_votes(); load_votes(); load_diagnostics(); refusal_and_drop(); prune_votes(); config(); }

@@ -140,7 +140,9 @@ void Pool::give_off(size_t off, size_t bytes) {
   free.emplace(off, len);
 }
 
-Store::~Store() = default;
+Store::~Store() {
+  if (durable_workspace) CUDA_CHECK(cudaFree(durable_workspace));
+}
 
 Store& Model::Impl::store_of() {
   if (!store_s) store_s = std::make_unique<Store>();
@@ -341,6 +343,17 @@ size_t durable_size(const durable::Header& hd) {
   return sizeof hd + (sizeof(uint64_t) + hd.page_bytes) * hd.pages + sizeof(uint64_t) + hd.window_bytes;
 }
 
+durable::Header durable_layout(int snap, bool spec) {
+  durable::Header hd;
+  hd.snap = snap;
+  hd.saved = snap & ~1;
+  hd.pages = (hd.saved - 1) / kPagePos + 1;
+  hd.page_bytes = kPageBytes;
+  hd.window_bytes = snap_bytes(spec);
+  hd.file_bytes = durable_size(hd);
+  return hd;
+}
+
 }  // namespace
 
 void Model::Impl::state_durable_config(const std::string& base, size_t bytes, uint64_t run_id) {
@@ -362,13 +375,10 @@ bool Model::Impl::state_durable_save(int h, uint64_t generation, int snap, bool 
   const int saved = snap & ~1;
   if (!ss.ordinary_durable || !ss.ram_only || ss.disk || snap < kSnapRows || snap > opt.max_ctx ||
       saved > ss.saved || window == ss.snaps.end() || !window->second) return false;
-  const int pages = (saved - 1) / kPagePos + 1;
-  if ((size_t)pages > ss.pages.size()) return false;
-  durable::Header hd;
+  auto hd = durable_layout(snap, spec != nullptr);
+  if (static_cast<size_t>(hd.pages) > ss.pages.size()) return false;
   hd.run_id = s.durable.run_id(), hd.generation = generation, hd.rank = rank;
-  hd.page_bytes = kPageBytes, hd.window_bytes = snap_bytes(spec != nullptr);
-  hd.saved = saved, hd.pages = pages, hd.snap = snap, hd.encoder_only = encoder_only;
-  hd.file_bytes = durable_size(hd);
+  hd.encoder_only = encoder_only;
   hd.checksum = durable::header_checksum(hd);
 
   return s.durable.save(generation, hd.file_bytes, [&](int fd) {
@@ -407,38 +417,67 @@ bool Model::Impl::state_durable_save(int h, uint64_t generation, int snap, bool 
   });
 }
 
-bool Model::Impl::state_durable_load(int h, uint64_t generation, int snap, bool encoder_only) {
+DurableLoadResult Model::Impl::state_durable_load(int h, uint64_t generation, int snap, bool encoder_only) {
   Store& s = store_of();
-  if (h <= 0 || s.sess.count(h) || !s.pool.base) return false;
+  using Result = DurableLoadResult;
+  if (h <= 0 || s.sess.count(h) || !s.pool.base) return Result::Precondition;
+  const bool dedicated = s.durable_workspace != nullptr;
+  if (dedicated && s.durable_workspace_handle) return Result::Precondition;
+  Result failure = Result::FileOpenOrMetadata;
   Store::Sess restored;
   restored.ram_only = true;
   const bool ok = s.durable.load(generation, [&](int fd, uint64_t bytes) {
     durable::Header hd;
-    if (bytes < sizeof hd || !durable::transfer(fd, &hd, sizeof hd, false) ||
-        hd.magic != durable::Header{}.magic || hd.checksum != durable::header_checksum(hd) || hd.reserved ||
+    if (bytes < sizeof hd) {
+      failure = Result::LayoutOrHeaderChecksum;
+      return false;
+    }
+    if (!durable::transfer(fd, &hd, sizeof hd, false)) {
+      failure = Result::FileReadOrBlockChecksum;
+      return false;
+    }
+    failure = Result::LayoutOrHeaderChecksum;
+    if (hd.magic != durable::Header{}.magic || hd.checksum != durable::header_checksum(hd) || hd.reserved ||
         hd.rank != rank || hd.run_id != s.durable.run_id() || hd.generation != generation ||
         hd.page_bytes != kPageBytes || hd.window_bytes != snap_bytes(spec != nullptr) ||
         hd.snap != snap || hd.snap < kSnapRows || hd.snap > opt.max_ctx || hd.saved != (hd.snap & ~1) ||
         hd.pages != (hd.saved - 1) / kPagePos + 1 || hd.encoder_only != encoder_only ||
         hd.file_bytes != bytes || durable_size(hd) != bytes) return false;
     const size_t device_bytes = Pool::round(hd.page_bytes) * hd.pages + Pool::round(hd.window_bytes);
-    if (device_bytes > s.pool.size - s.bytes) return false;
+    const size_t capacity = dedicated ? s.durable_workspace_bytes : s.pool.size - s.bytes;
+    if (device_bytes > capacity) {
+      failure = Result::PoolHeadroom;
+      return false;
+    }
     std::vector<uint8_t> staging(std::max(hd.page_bytes, hd.window_bytes));
+    size_t offset = 0;
     const auto take = [&](size_t n) {
+      if (dedicated) {
+        auto* ptr = s.durable_workspace + offset;
+        offset += Pool::round(n);  // device_bytes prevalidated the entire allocation
+        return ptr;
+      }
       uint8_t* ptr = s.pool.take(n);
       if (ptr) s.bytes += Pool::round(n);
       return ptr;
     };
     const auto copy = [&](uint8_t* dst, size_t n) {
-      return dst && cudaMemcpyAsync(dst, staging.data(), n, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+      if (!dst) {
+        failure = Result::PoolFragmentation;
+        return false;
+      }
+      failure = Result::DeviceStaging;
+      return cudaMemcpyAsync(dst, staging.data(), n, cudaMemcpyHostToDevice, st) == cudaSuccess &&
              cudaStreamSynchronize(st) == cudaSuccess;
     };
     for (int i = 0; i < hd.pages; ++i) {
+      failure = Result::FileReadOrBlockChecksum;
       if (!durable::get_block(fd, staging.data(), hd.page_bytes,
                               durable::block_seed(generation, kDurablePage, i))) return false;
       restored.pages.push_back(take(hd.page_bytes));
       if (!copy(restored.pages.back(), hd.page_bytes)) return false;
     }
+    failure = Result::FileReadOrBlockChecksum;
     if (!durable::get_block(fd, staging.data(), hd.window_bytes,
                             durable::block_seed(generation, kDurableWindow, hd.snap))) return false;
     uint8_t* window = take(hd.window_bytes);
@@ -447,17 +486,19 @@ bool Model::Impl::state_durable_load(int h, uint64_t generation, int snap, bool 
     return copy(window, hd.window_bytes);
   });
   if (!ok) {
-    for (auto* page : restored.pages) store_release(page, kPageBytes);
-    for (const auto& [pos, window] : restored.snaps) store_release(window, snap_bytes(spec != nullptr));
-    return false;
+    if (!dedicated) {
+      for (auto* page : restored.pages) store_release(page, kPageBytes);
+      for (const auto& [pos, window] : restored.snaps) store_release(window, snap_bytes(spec != nullptr));
+    }
+    return failure;
   }
   // A caller may expose this handle only after all ranks return success.
   // It is ephemeral and cannot itself create a durable generation.
   restored.used = s.clock;
   s.sess.emplace(h, std::move(restored));
-  return true;
+  if (dedicated) s.durable_workspace_handle = h;
+  return Result::Ok;
 }
-
 void Model::Impl::state_durable_drop(uint64_t generation) {
   store_of().durable.drop(generation);
 }
@@ -491,7 +532,7 @@ uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
     int victim = -1;
     const Store::Sess* selected = nullptr;
     for (const auto& [k, ss] : s.sess) {
-      if (k == h || ss.disk || std::find(s.pinned.begin(), s.pinned.end(), k) != s.pinned.end()) continue;
+      if (k == h || k == s.durable_workspace_handle || ss.disk || std::find(s.pinned.begin(), s.pinned.end(), k) != s.pinned.end()) continue;
       if (!selected || (ss.ram_only != selected->ram_only ? ss.ram_only : ss.used < selected->used)) {
         victim = k;
         selected = &ss;
@@ -894,6 +935,13 @@ void Model::Impl::state_free(int h) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end()) return;
+  if (h == s.durable_workspace_handle) {
+    // The slot and any copied window consume the source on the model stream.
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    s.sess.erase(it);
+    s.durable_workspace_handle = 0;
+    return;
+  }
   Store::Sess& ss = it->second;
   for (uint8_t* p : ss.pages) store_release(p, kPageBytes);
   for (auto& sn : ss.snaps) store_release(sn.second, snap_bytes(spec != nullptr));
@@ -943,6 +991,27 @@ void Model::Impl::state_drop_snap(int h, int pos) {
 }
 
 void Model::state_reserve(size_t bytes) { d_->state_reserve(bytes); }
+size_t Model::state_durable_workspace_bound() const {
+  if (d_->opt.max_ctx < kSnapRows) return 0;
+  const size_t pages = (static_cast<size_t>(d_->opt.max_ctx) - 1) / kPagePos + 1;
+  return pages * Pool::round(kPageBytes) + Pool::round(snap_bytes(d_->spec != nullptr));
+}
+bool Model::state_reserve_durable_workspace(size_t bytes) {
+  Store& s = d_->store_of();
+  if (!bytes || s.durable_workspace) return false;
+  void* base = nullptr;
+  if (cudaMalloc(&base, bytes) != cudaSuccess) return false;
+  s.durable_workspace = static_cast<uint8_t*>(base);
+  s.durable_workspace_bytes = bytes;
+  return true;
+}
+void Model::state_release_durable_workspace() {
+  Store& s = d_->store_of();
+  if (s.durable_workspace_handle) die("state: ordinary durable workspace still in use");
+  if (s.durable_workspace) CUDA_CHECK(cudaFree(s.durable_workspace));
+  s.durable_workspace = nullptr;
+  s.durable_workspace_bytes = 0;
+}
 size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->pool.size : 0; }
 void Model::state_pin(const std::vector<int>& h) { d_->store_of().pinned = h; }
 std::vector<int> Model::state_evicted() {
@@ -976,9 +1045,13 @@ void Model::state_keep(uint64_t gen) { d_->state_keep(gen); }
 void Model::state_durable_config(const std::string& base, size_t bytes, uint64_t run_id) {
   d_->state_durable_config(base, bytes, run_id);
 }
+size_t Model::state_durable_file_bound(int snap) const {
+  if (snap < kSnapRows || snap > d_->opt.max_ctx) return 0;
+  return durable_layout(snap, true).file_bytes;
+}
 void Model::state_mark_ordinary_durable(int h) { d_->state_mark_ordinary_durable(h); }
 bool Model::state_durable_save(int h, uint64_t generation, int snap, bool encoder_only) { return d_->state_durable_save(h, generation, snap, encoder_only); }
-bool Model::state_durable_load(int h, uint64_t generation, int snap, bool encoder_only) { return d_->state_durable_load(h, generation, snap, encoder_only); }
+DurableLoadResult Model::state_durable_load(int h, uint64_t generation, int snap, bool encoder_only) { return d_->state_durable_load(h, generation, snap, encoder_only); }
 void Model::state_durable_drop(uint64_t generation) { d_->state_durable_drop(generation); }
 bool Model::state_durable_prune(const std::vector<uint64_t>& committed) { return d_->state_durable_prune(committed); }
 uint64_t Model::state_kept() const { return d_->store_s ? d_->store_s->loaded_gen : 0; }
@@ -1010,8 +1083,9 @@ Model::StateInfo Model::state_info(int h) const {
     return r;
   }
   r.end_pos = ss.end ? ss.end_pos : -1;
+  r.window_bytes = Pool::round(snap_bytes(spec));
   for (const auto& sn : ss.snaps) r.snaps.push_back(sn.first);
-  r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * Pool::round(snap_bytes(spec)) +
+  r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * r.window_bytes +
             (ss.end ? Pool::round(end_bytes(spec)) : 0);
   return r;
 }

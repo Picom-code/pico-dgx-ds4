@@ -176,9 +176,39 @@ void private_and_corrupt_files() {
 
 }  // namespace
 
+
+void reserve_and_prune_ancestors() {
+  TmpDir temp;
+  Fixture f;
+  Index index;
+  assert(index.open(temp.path, "scope", {16, 1000000, 600}));
+  const auto images = f.images();
+  // Reserve checks budget and validity before publish.
+  assert(!index.reserve_publish(1, f.prompt, images, 12, 2000000, 10, 12));
+  assert(index.reserve_publish(1, f.prompt, images, 12, 300, 10, 12).value_or(0) == 2);
+  assert(index.publish(1, f.prompt, images, 12, 300, 10, 12, true));
+
+  // Build a deeper chain on the same conversation:
+  // id 1 at 12 tokens (>= 65536 back from 66000, kept as anchor),
+  // id 4 at 10 tokens (>= 65536 back, pruned because at most one anchor is kept),
+  // id 2 at 1000 tokens (within 65536 of 66000, pruned),
+  // id 3 at 66000 tokens (kept).
+  std::vector<int32_t> deep(66020, 7);
+  std::copy(f.prompt.begin(), f.prompt.end(), deep.begin());
+  assert(index.publish(4, deep, images, 10, 300, 11, 10, true));
+  assert(index.publish(2, deep, images, 1000, 300, 12, 1000, true));
+  assert(index.publish(3, deep, images, 66000, 300, 13, 66000, true));
+  index.prune_superseded_ancestors(3, deep, images, 66000);
+  auto evicted = index.take_evicted();
+  std::sort(evicted.begin(), evicted.end());
+  assert((evicted == std::vector<CheckpointId>{2, 4}));
+  assert(index.contains(1) && !index.contains(2) && index.contains(3) && !index.contains(4));
+}
+
 int main() {
   identity();
   roundtrip();
   budgets();
+  reserve_and_prune_ancestors();
   private_and_corrupt_files();
 }

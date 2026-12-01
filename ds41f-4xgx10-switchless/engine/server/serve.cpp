@@ -846,7 +846,13 @@ class Server {
         bytes -= sess_.at(id).image_rows.capacity() * sizeof(uint16_t);
       }
     }
-    for (const uint64_t id : drop) release(id);
+    for (const uint64_t id : drop) {
+      if (Session* s = find(id); s && !flying_.count(id) && s->durable_prompt) {
+        publish_one_image(*s);
+        forget_evicted();
+      }
+      release(id);
+    }
   }
   static bool ordinary_image_cache_enabled() {
     static const bool enabled = [] {
@@ -863,40 +869,73 @@ class Server {
   bool durable_request(const Request& rq) const {
     return durable_.enabled() && image_cache_enabled(rq) && (rq.h.flags & image_prefix::kFlagDurable);
   }
+  bool publish_one_image(Session& x) {
+    if (!x.durable_prompt || x.image_spans.empty()) return false;
+    const int n = std::exchange(x.durable_prompt, 0);
+    const auto info = m_.state_info(x.h);
+    const int best = durable_snapshot(x, info, n);
+    if (best < 0) return false;
+    const int q = best & ~1;
+    Cmd c{};
+    c.op = kCmdState;
+    c.slot = x.slot;
+    c.ops[c.n_ops++] = {kStMarkOrdinaryDurable, x.h, 0, 0};
+    if (info.saved < q) c.ops[c.n_ops++] = {kStSave, x.h, info.saved, q};
+    issue(c);
+    const bool enc = std::find(x.enc_snaps.begin(), x.enc_snaps.end(), best) != x.enc_snaps.end();
+    durable_.save(m_, ring_, x.h, rng_(), x.hist, x.image_spans, x.image_rows,
+                  best, enc, static_cast<uint64_t>(unix_now()), o_.durable_image_bytes);
+    return true;
+  }
   void publish_image() {
     for (auto& [id, x] : sess_) {
       if (!x.durable_prompt) continue;
-      const int n = std::exchange(x.durable_prompt, 0);
-      const auto info = m_.state_info(x.h);
-      const int last_image = x.image_spans.back().start + x.image_spans.back().rows;
-      int best = -1;
-      // Prefer a window slightly inside the submitted prompt, before its mutable
-      // answer framing. Prefer covering every screenshot; then consider older ones.
-      std::tuple<bool, bool, int> best_key{};
-      for (const int snap : info.snaps) {
-        const int q = snap & ~1;
-        if (q < 128 || snap > n || (x.slot < 0 && q > info.saved) ||
-            q < static_cast<int>(x.image_spans.front().start + x.image_spans.front().rows)) continue;
-        bool split = false;
-        for (const auto& img : x.image_spans)
-          if (img.start < static_cast<unsigned>(snap) && img.start + img.rows > static_cast<unsigned>(q)) split = true;
-        if (split) continue;
-        auto key = std::make_tuple(q >= last_image, q <= n - kReplay, q);
-        if (key > best_key) best = snap, best_key = key;
-      }
-      if (best < 0) continue;
-      const int q = best & ~1;
-      Cmd c{};
-      c.op = kCmdState;
-      c.slot = x.slot;
-      c.ops[c.n_ops++] = {kStMarkOrdinaryDurable, x.h, 0, 0};
-      if (info.saved < q) c.ops[c.n_ops++] = {kStSave, x.h, info.saved, q};
-      issue(c);
-      const bool enc = std::find(x.enc_snaps.begin(), x.enc_snaps.end(), best) != x.enc_snaps.end();
-      durable_.save(m_, ring_, x.h, rng_(), x.hist, x.image_spans, x.image_rows,
-                    best, enc, static_cast<uint64_t>(unix_now()), o_.durable_image_bytes);
-      return;
+      if (publish_one_image(x)) return;
     }
+  }
+  static int durable_snapshot(const Session& x, const model::Model::StateInfo& info, int n) {
+    const int last_image = x.image_spans.back().start + x.image_spans.back().rows;
+    int best = -1;
+    // Prefer a window slightly inside the submitted prompt, before its mutable
+    // answer framing. Prefer covering every screenshot; then consider older ones.
+    std::tuple<bool, bool, int> best_key{};
+    for (const int snap : info.snaps) {
+      const int q = snap & ~1;
+      if (q < 128 || snap > n || (x.slot < 0 && q > info.saved) ||
+          q < static_cast<int>(x.image_spans.front().start + x.image_spans.front().rows)) continue;
+      bool split = false;
+      for (const auto& img : x.image_spans)
+        if (img.start < static_cast<unsigned>(snap) && img.start + img.rows > static_cast<unsigned>(q)) split = true;
+      if (split) continue;
+      auto key = std::make_tuple(q >= last_image, q <= n - kReplay, q);
+      if (key > best_key) best = snap, best_key = key;
+    }
+    return best;
+  }
+  // Opt-in: drop non-essential window snapshots from a pending image session
+  // when doing so brings the store back under budget without freeing it.
+  bool trim_pending_image(Session& x, const model::Model::StateInfo& info, size_t over) {
+    static const bool enabled = [] {
+      const char* value = std::getenv("DSGB10_ORDINARY_TRIM_PENDING_IMAGE");
+      return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled || !x.image || !x.durable_prompt || x.image_spans.empty() || !info.window_bytes || !over)
+      return false;
+    const int keep = durable_snapshot(x, info, x.durable_prompt);
+    if (keep < 0) return false;
+    const size_t need = 1 + (over - 1) / info.window_bytes;
+    if (need > info.snaps.size()) return false;
+    std::vector<StateOp> drops;
+    for (int snap : info.snaps) {
+      if (snap == keep || snap == x.pe_snap) continue;
+      drops.push_back({kStDropSnap, x.h, snap, 0});
+      if (drops.size() == need) break;
+    }
+    if (drops.size() != need) return false;
+    state(drops);
+    for (const auto& op : drops)
+      std::erase(x.enc_snaps, op.a);
+    return true;
   }
   // Least recently used sessions out until the store fits the budget: spilled to the disk tier (one live
   // in a slot saved first, and the slot let go), or freed without one. Sessions in flight stay.
@@ -905,17 +944,78 @@ class Server {
     std::vector<StateOp> v;
     std::vector<uint64_t> out;
     size_t bytes = m_.state_bytes();
-    while (bytes > budget_) {
+    auto is_pending_image = [](const Session& s) {
+      return s.image && s.durable_prompt > 0 && !s.image_spans.empty();
+    };
+    auto choose_victim = [&](auto skip) {
       auto victim = sess_.end();
-      for (auto it = sess_.begin(); it != sess_.end(); ++it)
-        if (it->first != keep && !flying_.count(it->first) && std::find(out.begin(), out.end(), it->first) == out.end() &&
-            (victim == sess_.end() || (it->second.image != victim->second.image
-                 ? it->second.image : it->second.used < victim->second.used)) &&
-            !(disk && m_.state_info(it->second.h).on_disk))
-          victim = it;
+      for (auto it = sess_.begin(); it != sess_.end(); ++it) {
+        if (it == skip || it->first == keep || flying_.count(it->first) ||
+            std::find(out.begin(), out.end(), it->first) != out.end() ||
+            (disk && m_.state_info(it->second.h).on_disk)) continue;
+        if (victim == sess_.end()) { victim = it; continue; }
+        if (disk) {
+          // Fair LRU across text and images: cold text spills losslessly to NVMe,
+          // and any cold pending image is trimmed, preserved behind a needed spill,
+          // or flushed to durable disk before its RAM pages are freed.
+          if (it->second.used < victim->second.used) victim = it;
+        } else {
+          if (it->second.image != victim->second.image
+                  ? it->second.image : it->second.used < victim->second.used)
+            victim = it;
+        }
+      }
+      return victim;
+    };
+    while (bytes > budget_) {
+      auto victim = choose_victim(sess_.end());
       if (victim == sess_.end()) break;
-      const size_t b = m_.state_info(victim->second.h).bytes;
+      const auto info = m_.state_info(victim->second.h);
+      size_t b = info.bytes;
+      if (v.empty() && trim_pending_image(victim->second, info, bytes - budget_)) {
+        bytes = m_.state_bytes();
+        if (bytes <= budget_) break;
+        b = m_.state_info(victim->second.h).bytes;
+      }
+      if (v.empty() && disk && b < bytes - budget_ && victim->second.image &&
+          victim->second.durable_prompt && !victim->second.image_spans.empty()) {
+        static const bool preserve = [] {
+          const char* value = std::getenv("DSGB10_ORDINARY_PRESERVE_PENDING_ON_SPILL");
+          return value && std::strcmp(value, "1") == 0;
+        }();
+        if (preserve && durable_snapshot(victim->second, info, victim->second.durable_prompt) >= 0) {
+          const auto next = choose_victim(victim);
+          if (next != sess_.end() && !next->second.image) {
+            const size_t spill_bytes = m_.state_info(next->second.h).bytes;
+            if (spill_bytes >= bytes - budget_) {
+              victim = next;
+              b = spill_bytes;
+            }
+          }
+        }
+      }
       const bool spill = disk && !victim->second.image;
+      if (!spill && is_pending_image(victim->second)) {
+        const uint64_t vid = victim->first;
+        // Flush any already-queued spills/frees first; they may already bring us under budget.
+        if (!v.empty()) {
+          state(v);
+          v.clear();
+          forget_evicted();
+          bytes = m_.state_bytes();
+          if (bytes <= budget_) break;
+          victim = sess_.find(vid);
+          if (victim == sess_.end()) continue;
+        }
+        // Persist the pending image checkpoint to durable disk before freeing its RAM pages.
+        publish_one_image(victim->second);
+        forget_evicted();
+        bytes = m_.state_bytes();
+        if (bytes <= budget_) break;
+        victim = sess_.find(vid);
+        if (victim == sess_.end()) continue;
+        b = m_.state_info(victim->second.h).bytes;
+      }
       std::printf("serve: %s session %016llx (%.1f MiB, %zu positions)\n", spill ? "spill" : "evict",
                   (unsigned long long)victim->first, b / 1048576.0, victim->second.hist.size());
       bytes -= std::min(bytes, b);
@@ -1184,6 +1284,7 @@ class Server {
       }
       // Disk records omit the prefill frontier required by exact level 2.
       if (!pl.q && reuse_exact() < 2 && durable_request(f.rq)) {
+        evict(h.session_id);
         const auto hit = durable_.load(m_, ring_, next_h_, prompt, f.rq.spans, f.rq.img,
                                        static_cast<uint64_t>(unix_now()), o_.ced);
         if (hit) {

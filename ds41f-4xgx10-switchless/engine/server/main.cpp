@@ -749,6 +749,20 @@ int main(int argc, char** argv) {
     durable_images = durable::configure(m, ring, a.rank, disk_dir, disk_tag,
         [&] { return run_id(a); }, [&] { return !in_git_tree(disk_dir); });
   } catch (const std::exception& e) { die("ordinary durable startup refused: %s", e.what()); }
+  if (durable_images.workspace) {
+    const size_t margin = static_cast<size_t>(a.session_margin_gib * 1073741824.0);
+    const size_t cache = a.no_engram ? 0 : static_cast<size_t>(a.engram_cache_mib) << 20;
+    const bool reserved = durable::reserve_workspace(m, ring, [&] {
+      size_t device = 0, total = 0;
+      if (cudaMemGetInfo(&device, &total) != cudaSuccess) return size_t{0};
+      const size_t host = mem_available();
+      if (device <= margin || host <= margin || host - margin <= cache) return size_t{0};
+      return std::min(device - margin, host - margin - cache);
+    });
+    if (a.rank == 0)
+      std::printf("ordinary durable fixed workspace: %zu MiB per rank\n",
+                  reserved ? m.state_durable_workspace_bound() >> 20 : size_t{0});
+  }
   ring.barrier();
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
