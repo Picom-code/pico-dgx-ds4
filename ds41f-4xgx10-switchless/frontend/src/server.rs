@@ -1032,25 +1032,31 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)),
         prediction: Vec::new(),
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let (req_id, rx, kept) = match app.engine.submit_checked(submit) {
         Ok(x) => x,
         Err(e) => {
             app.sessions.lock().unwrap().abandon(plan.session_id);
             return Err(unavailable(e));
         }
     };
+    let session_id = if kept {
+        plan.session_id
+    } else {
+        app.sessions.lock().unwrap().abandon(plan.session_id);
+        0
+    };
     eprintln!(
         "req {req_id} images: {n_images} ({n_rows} rows, {cache_hits} cached), encoder {encoder_ms:.0} ms; plan: {}",
-        plan.describe(p.prompt.len())
+        if kept { plan.describe(p.prompt.len()) } else { "(not kept)".into() }
     );
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
-        session_id: plan.session_id,
+        session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
-        prompt_images: img_spans,
+        prompt_images: if kept { img_spans } else { Vec::new() },
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),

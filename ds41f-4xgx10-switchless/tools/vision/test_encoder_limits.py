@@ -181,6 +181,22 @@ class EmbeddingCacheTests(unittest.TestCase):
         enc.handle({"images": [image(30)]})
         self.assertEqual(enc.calls, [b"30"])
 
+    def test_cached_counts_enforced_before_running_vit(self):
+        enc = load_encoder(max_rows=100, cache_mb=1)
+        # 60 cached rows + 60-row miss crosses max_rows=100 BEFORE ViT runs on the miss
+        with self.assertRaises(enc.TooManyRows) as e:
+            enc.handle({"images": [image(60)], "cached_images": 1, "cached_rows": 60, "max_rows": 200})
+        self.assertIn("at most 100 image tokens", str(e.exception))
+        self.assertEqual(enc.calls, [], "ViT must not run when cached_rows + miss exceeds limit")
+
+        # All-hit limit validation (images=[]): passes when within caps, fails when over rows or max_images
+        out, data = enc.handle({"images": [], "cached_images": 2, "cached_rows": 90, "max_rows": 200})
+        self.assertEqual((out, data), ([], b""))
+        with self.assertRaises(enc.TooManyRows):
+            enc.handle({"images": [], "cached_images": 2, "cached_rows": 101, "max_rows": 200})
+        with self.assertRaises(ValueError):
+            enc.handle({"images": [], "cached_images": enc.a.max_images + 1, "cached_rows": 10, "max_rows": 200})
+
 
 if __name__ == "__main__":
     unittest.main()

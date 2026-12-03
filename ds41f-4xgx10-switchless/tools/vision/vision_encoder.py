@@ -314,14 +314,48 @@ def _cache_put(sha, entry):
         _cache_bytes += sz
 
 
+def _encode_uncached(raw, sha, total, limit, k, total_images):
+    """Run measure + ViT encode while holding _lock, returning only CPU data so no GPU tensors
+    survive past the lock block."""
+    cached = _cache_get(sha)
+    if cached is not None:
+        rows, h64, g, blob = cached
+        if total + rows > limit:
+            raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                              % (limit, k, total_images, total + rows))
+        return rows, h64, g, blob, True
+    patches, types, grid = measure(raw)
+    nrows = types.numel()
+    if total + nrows > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
+        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                          % (limit, k, total_images, total + nrows))
+    span, g = encode(patches, types, grid)
+    assert span.shape[0] == nrows, (span.shape, nrows)
+    torch.cuda.synchronize()
+    blob = span.view(torch.int16).cpu().numpy().tobytes()
+    rows = span.shape[0]
+    h64 = int.from_bytes(sha[:8], "little")
+    _cache_put(sha, (rows, h64, g, blob))
+    return rows, h64, g, blob, False
+
+
 def handle(req):
     recs = req.get("images") or []
-    if not recs or len(recs) > a.max_images:
+    cached_images = req.get("cached_images", 0)
+    cached_rows = req.get("cached_rows", 0)
+    if (not isinstance(cached_images, int) or isinstance(cached_images, bool) or cached_images < 0
+            or not isinstance(cached_rows, int) or isinstance(cached_rows, bool) or cached_rows < 0):
+        raise ValueError("invalid cached image counts")
+    total_images = cached_images + len(recs)
+    if total_images < 1 or total_images > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
-    limit, total = row_limit(req), 0
+    limit, total = row_limit(req), cached_rows
+    if total > limit:
+        raise TooManyRows("at most %d image tokens per request; the cached %d of %d images already take %d"
+                          % (limit, cached_images, total_images, total))
     out, blobs = [], []
     hits = 0
-    for k, r in enumerate(recs, 1):
+    for k, r in enumerate(recs, cached_images + 1):
         t0 = time.time()
         raw = fetch(r)
         sha = hashlib.sha256(raw).digest()
@@ -331,42 +365,22 @@ def handle(req):
             total += rows
             if total > limit:
                 raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, len(recs), total))
+                                  % (limit, k, total_images, total))
             blobs.append(blob)
             ms = 1e3 * (time.time() - t0)
             out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
             hits += 1
             continue
         with _lock:
-            # Re-check in case another thread encoded the same image while we waited for _lock
-            cached = _cache_get(sha)
-            if cached is not None:
-                rows, h64, g, blob = cached
-                total += rows
-                if total > limit:
-                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                      % (limit, k, len(recs), total))
-                blobs.append(blob)
-                ms = 1e3 * (time.time() - t0)
-                out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
-                hits += 1
-                continue
-            patches, types, grid = measure(raw)
-            total += types.numel()
-            if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
-                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, len(recs), total))
-            span, g = encode(patches, types, grid)
-            assert span.shape[0] == types.numel(), (span.shape, types.numel())
-            torch.cuda.synchronize()
-            blob = span.view(torch.int16).cpu().numpy().tobytes()
-            rows = span.shape[0]
-            h64 = int.from_bytes(sha[:8], "little")
-            _cache_put(sha, (rows, h64, g, blob))
+            rows, h64, g, blob, was_hit = _encode_uncached(raw, sha, total, limit, k, total_images)
+        total += rows
         ms = 1e3 * (time.time() - t0)
         blobs.append(blob)
         out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
-        log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+        if was_hit:
+            hits += 1
+        else:
+            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
     if hits:
         log(f"cache hit {hits}/{len(recs)} images ({_cache_bytes / 1048576:.1f} MiB resident)")
     return out, b"".join(blobs)
@@ -408,7 +422,7 @@ class H(socketserver.BaseRequestHandler):
                     hdr = {"ok": True, "images": imgs, "max_rows": a.max_rows, "max_images": a.max_images}
             except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
                 log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
+                hdr, data = {"ok": False, "error": str(e)[:500], "max_rows": a.max_rows, "max_images": a.max_images}, b""
                 if isinstance(e, TooManyRows):
                     hdr["code"] = "too_many_rows"
             _last = time.time()

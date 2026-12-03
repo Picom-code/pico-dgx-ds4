@@ -1,7 +1,10 @@
 //! Client side of the rank-0 socket: one connection, many requests multiplexed by req_id.
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
-use crate::protocol::{read_frame, read_frame_with_reserved, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, VERSION};
+use crate::protocol::{
+    read_frame, read_frame_with_reserved, Done, DoneReason, Frame, HelloEngine, Submit, Tokens,
+    FLAG_IMAGES, FLAG_KEEP, HELLO_IMAGE_REUSE, VERSION,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +29,8 @@ struct Pending {
 struct Conn {
     tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pending: HashMap<u64, Pending>,
+    /// Capability bits from the active connection's T_HELLO_ENGINE (0 when disconnected or older engine).
+    features: u16,
 }
 
 struct Inner {
@@ -62,11 +67,27 @@ impl EngineClient {
 
     /// Send a request (its req_id is assigned here). Events arrive on the receiver; the last one is
     /// always Done.
-    pub fn submit(&self, mut s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
+    pub fn submit(&self, s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
+        let (req_id, rx, _) = self.submit_checked(s)?;
+        Ok((req_id, rx))
+    }
+
+    /// Send a request, validating image-reuse capability under the same connection lock that writes
+    /// the frame. If an image request asks for `FLAG_KEEP` against a connection that did not
+    /// advertise `HELLO_IMAGE_REUSE` (e.g. after an engine rollback), it is downgraded to a one-shot
+    /// request on the wire and `kept` is returned as `false`.
+    pub fn submit_checked(&self, mut s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>, bool), String> {
         s.req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
+        if (s.flags & FLAG_IMAGES) != 0 && (c.features & HELLO_IMAGE_REUSE) == 0 {
+            s.flags &= !FLAG_KEEP;
+            s.session_id = 0;
+            s.base_session_id = 0;
+            s.prefix_hint = 0;
+        }
+        let kept = (s.flags & FLAG_KEEP) != 0;
         let req_id = s.req_id;
         c.pending.insert(req_id, Pending { tx, n_top: if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 } });
         // encoded from the request itself, which is dropped with it: a request with images carries their
@@ -75,7 +96,7 @@ impl EngineClient {
             c.pending.remove(&req_id);
             return Err("engine not connected".into());
         }
-        Ok((req_id, rx))
+        Ok((req_id, rx, kept))
     }
 
     pub fn cancel(&self, req_id: u64) {
@@ -109,6 +130,7 @@ async fn run(inner: Arc<Inner>) {
                 let pending = {
                     let mut c = inner.conn.lock().unwrap();
                     c.tx = None;
+                    c.features = 0;
                     std::mem::take(&mut c.pending)
                 };
                 for (req_id, p) in pending {
@@ -161,7 +183,11 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         hello.max_sessions
     );
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    inner.conn.lock().unwrap().tx = Some(tx);
+    {
+        let mut c = inner.conn.lock().unwrap();
+        c.tx = Some(tx);
+        c.features = hello.features;
+    }
     inner.info.send_replace(Some(hello));
     let writer = tokio::spawn(async move {
         while let Some(b) = rx.recv().await {
