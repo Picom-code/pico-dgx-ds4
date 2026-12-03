@@ -197,6 +197,13 @@ class EmbeddingCacheTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             enc.handle({"images": [], "cached_images": enc.a.max_images + 1, "cached_rows": 10, "max_rows": 200})
 
+        # Mismatched instance_id rejects before fetching or encoding any misses
+        enc.calls.clear()
+        enc.measured.clear()
+        with self.assertRaisesRegex(ValueError, "stale encoder instance"):
+            enc.handle({"images": [image(30)], "cached_images": 1, "cached_rows": 30, "instance_id": "wrong-id"})
+        self.assertEqual((enc.measured, enc.calls), ([], []))
+
     def test_span_hash_reflects_embedding_bytes_not_only_raw_image(self):
         enc1 = load_encoder(max_rows=100, cache_mb=0)
         enc2 = load_encoder(max_rows=100, cache_mb=0)

@@ -664,12 +664,25 @@ class Server {
   void keep() {
     if (!o_.keep_bytes || o_.keep_index.empty()) return;
     const double t0 = now_s(), wall = unix_now();
+    // Image sessions are omitted from on-disk restart files: free them before saving live text
+    // slots so saving a soon-discarded image session never evicts a reusable text session.
+    std::vector<StateOp> drop_img;
+    for (auto it = sess_.begin(); it != sess_.end();) {
+      if (!it->second.img_spans.empty()) {
+        if (it->second.slot >= 0) slot_[it->second.slot] = 0;
+        drop_img.push_back({kStFree, it->second.h, 0, 0});
+        it = sess_.erase(it);
+        continue;
+      }
+      ++it;
+    }
+    if (!drop_img.empty()) state(drop_img);
     for (int s = 0; s < (int)slot_.size(); ++s) persist_slot(s, true);
     std::vector<StateOp> v;
     std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
     int old = 0, before = 0;
     for (auto it = sess_.begin(); it != sess_.end();) {
-      if (wall - it->second.t_used > o_.keep_age_s || !it->second.img_spans.empty()) {
+      if (wall - it->second.t_used > o_.keep_age_s) {
         v.push_back({kStFree, it->second.h, 0, 0});
         it = sess_.erase(it);
         ++old;

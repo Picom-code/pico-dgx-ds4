@@ -352,6 +352,9 @@ def _encode_uncached(raw, sha, total, limit, k, total_images):
 
 
 def handle(req):
+    want_inst = req.get("instance_id")
+    if want_inst is not None and want_inst != _instance_id:
+        raise ValueError("stale encoder instance")
     recs = req.get("images") or []
     cached_images = req.get("cached_images", 0)
     cached_rows = req.get("cached_rows", 0)

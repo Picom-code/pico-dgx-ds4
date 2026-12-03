@@ -202,7 +202,7 @@ struct EncoderMeta {
 /// The images' rows from the encoder. `max_rows` caps the rows of all the images together: over it the
 /// request is refused (an error that `is_request_error`) before any row is read from the encoder.
 pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: usize) -> Result<Encoded, String> {
-    let (enc, _) = encode_with_limits(addr, records, timeout, max_rows, 0, 0).await.map_err(|(e, _)| e)?;
+    let (enc, _) = encode_with_limits(addr, records, timeout, max_rows, 0, 0, None).await.map_err(|(e, _)| e)?;
     Ok(enc)
 }
 
@@ -213,6 +213,7 @@ async fn encode_with_limits<T: serde::Serialize>(
     max_rows: usize,
     cached_images: usize,
     cached_rows: usize,
+    instance_id: Option<&str>,
 ) -> Result<(Encoded, Option<EncoderMeta>), (String, Option<EncoderMeta>)> {
     if cached_images + records.len() > MAX_IMAGES {
         return Err((format!("at most {MAX_IMAGES} images per request"), None));
@@ -225,7 +226,7 @@ async fn encode_with_limits<T: serde::Serialize>(
             .map_err(|e| (format!("the image encoder is not reachable: {e}"), None))?;
         // serialised from the records where they are (no copy of them first), and freed once sent:
         // inline images are megabytes each, and the wait for the encoder is the long part
-        let body = EncodeRequest { images: records, max_rows, cached_images, cached_rows }
+        let body = EncodeRequest { images: records, max_rows, cached_images, cached_rows, instance_id }
             .to_bytes()
             .map_err(|e| (e, None))?;
         s.write_all(&(body.len() as u32).to_le_bytes()).await.map_err(|e| (e.to_string(), None))?;
@@ -579,7 +580,7 @@ pub async fn encode_cached(
     let fits_local_rows = cached_rows <= dsfront_max_rows && (miss_recs.is_empty() || cached_rows < dsfront_max_rows);
     if hits > 0 && fits_local_rows {
         if let Some(expected) = expected_instance {
-            match encode_with_limits(addr, &miss_recs, timeout, dsfront_max_rows, hits, cached_rows).await {
+            match encode_with_limits(addr, &miss_recs, timeout, dsfront_max_rows, hits, cached_rows, Some(expected.as_str())).await {
                 Ok((miss_enc, Some(meta))) if meta.instance_id == expected => {
                     if records.len() > MAX_IMAGES.min(meta.max_images) {
                         return Err(format!("at most {} images per request", MAX_IMAGES.min(meta.max_images)));
@@ -660,7 +661,7 @@ pub async fn encode_cached(
     drop(slots);
 
     // Zero-copy full-request path (cold cache, all-URL requests, cache disabled, encoder restart, or legacy encoder).
-    let (enc, meta) = match encode_with_limits(addr, records, timeout, dsfront_max_rows, 0, 0).await {
+    let (enc, meta) = match encode_with_limits(addr, records, timeout, dsfront_max_rows, 0, 0, None).await {
         Ok(v) => v,
         Err((e, meta)) => {
             if is_request_error(&e) {
@@ -748,6 +749,8 @@ struct EncodeRequest<'a, T: serde::Serialize> {
     cached_images: usize,
     #[serde(skip_serializing_if = "is_zero")]
     cached_rows: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_id: Option<&'a str>,
 }
 
 impl<T: serde::Serialize> EncodeRequest<'_, T> {
@@ -844,7 +847,7 @@ pub(crate) mod tests {
         let recs = vec![json!({"url": "data:image/png;base64,QUJD", "detail": "high"})];
         encode(&addr, &recs, T, 123).await.unwrap();
         assert_eq!(enc.await.unwrap(), json!({"images": recs, "max_rows": 123}));
-        let bytes = EncodeRequest { images: &recs, max_rows: 123, cached_images: 0, cached_rows: 0 }.to_bytes().unwrap();
+        let bytes = EncodeRequest { images: &recs, max_rows: 123, cached_images: 0, cached_rows: 0, instance_id: None }.to_bytes().unwrap();
         assert_eq!(bytes, json!({"images": recs, "max_rows": 123}).to_string().into_bytes());
         assert_eq!(bytes.capacity(), bytes.len(), "sized once");
     }
@@ -1160,7 +1163,9 @@ pub(crate) mod tests {
         let seen = enc_restart.await.unwrap();
         assert_eq!(seen.len(), 2, "instance_id change must flush cache and resend full request");
         assert_eq!(seen[0]["images"], json!([]));
+        assert_eq!(seen[0]["instance_id"], json!("inst-1"));
         assert_eq!(seen[1]["images"], json!([r1]));
+        assert!(seen[1].get("instance_id").is_none());
 
         // Encoder restarts as "inst-3" with raised caps (max_rows=500, max_images=10): full request succeeds
         let (addr3, _enc3) = fake_encoder(reply_with_meta(&[60, 60, 60], 500, 10, "inst-3"), true).await;

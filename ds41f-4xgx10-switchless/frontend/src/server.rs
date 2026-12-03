@@ -1011,7 +1011,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     impl Drop for SessionGuard {
         fn drop(&mut self) {
             if self.session_id != 0 {
-                self.app.sessions.lock().unwrap().abandon(self.session_id);
+                self.app.sessions.lock().unwrap().cancel_reservation(self.session_id);
             }
         }
     }

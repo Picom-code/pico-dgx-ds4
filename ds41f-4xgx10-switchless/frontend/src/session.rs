@@ -503,6 +503,19 @@ impl SessionTable {
         self.sessions.remove(&session_id);
     }
 
+    /// Undo a reservation that never reached the engine (e.g. cancelled before submit or downgraded
+    /// to a fresh one-shot session ID): restores `busy = false` for an existing session and removes
+    /// only newly reserved empty entries.
+    pub fn cancel_reservation(&mut self, session_id: u64) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            if s.ids.is_empty() && s.text.is_empty() {
+                self.sessions.remove(&session_id);
+            } else {
+                s.busy = false;
+            }
+        }
+    }
+
     /// Drop least recently used idle sessions over the limits; returns their ids.
     fn evict(&mut self, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
