@@ -281,20 +281,83 @@ impl SessionTable {
         let (plan, released, _) = self.plan_with_images(text, &[], None, tok, threads).expect("text-only plan has no images");
         (plan, released)
     }
+}
 
-    /// Choose the session, expanded token ids, and image span metadata for a prompt that may carry
-    /// images (`new_images` = `[(rows, hash)]` in placeholder order). Matches existing sessions on
-    /// both text AND image content hashes so identical placeholder tokens never alias different images.
-    /// When `max_ctx` is `Some(ctx)` and the expanded prompt reaches `ctx`, returns `Err` without
-    /// mutating or evicting any existing session.
-    pub fn plan_with_images(
-        &mut self,
+/// Snapshot of the best matching prefix captured under the `SessionTable` lock so tail
+/// tokenization and image expansion can run without holding the shared session mutex.
+pub struct ImagePrefixSnap {
+    req_imgs: Vec<(usize, usize, u32, u64)>,
+    top: Option<(u64, usize)>,
+    in_place_candidate: Option<u64>,
+    base_sid: u64,
+    reused: usize,
+    prefix_ids: Vec<u32>,
+    cut: usize,
+    prefix_spans: Vec<ImageSpanMeta>,
+    prefix_imgs: usize,
+}
+
+/// Tokenized and context-checked multimodal plan ready to reserve in `SessionTable`.
+pub struct PreparedImagePlan {
+    top: Option<(u64, usize)>,
+    in_place_candidate: Option<u64>,
+    base_sid: u64,
+    reused: usize,
+    ids: Vec<u32>,
+    final_spans: Vec<ImageSpanMeta>,
+}
+
+impl ImagePrefixSnap {
+    /// Tokenize the unmatched tail and expand its image placeholders without holding the
+    /// `SessionTable` lock. Checks `max_ctx` before any reservation or eviction occurs.
+    pub fn expand_tail(
+        mut self,
         text: &str,
-        new_images: &[(u32, u64)],
         max_ctx: Option<usize>,
         tok: &Tokenizer,
         threads: usize,
-    ) -> Result<(Plan, Vec<u64>, Vec<ImageSpanMeta>), String> {
+    ) -> Result<PreparedImagePlan, String> {
+        let tail_raw = tok.encode_parallel(&text[self.cut..], threads);
+        if self.prefix_imgs < self.req_imgs.len() {
+            let tail_rows: Vec<u32> = self.req_imgs[self.prefix_imgs..].iter().map(|x| x.2).collect();
+            let (tail_exp, tail_starts) = crate::vision::expand(&tail_raw, &tail_rows)?;
+            let base_tok = self.prefix_ids.len();
+            for (&(b0, b1, rows, hash), local_start) in self.req_imgs[self.prefix_imgs..].iter().zip(tail_starts.into_iter()) {
+                self.prefix_spans.push(ImageSpanMeta {
+                    byte_start: b0,
+                    byte_end: b1,
+                    token_start: base_tok + local_start as usize,
+                    rows,
+                    hash,
+                });
+            }
+            self.prefix_ids.extend(tail_exp);
+        } else {
+            self.prefix_ids.extend(tail_raw);
+        }
+
+        if let Some(ctx) = max_ctx {
+            if self.prefix_ids.len() >= ctx {
+                return Err(format!("the prompt is {} tokens with its images; the context window is {ctx}", self.prefix_ids.len()));
+            }
+        }
+
+        Ok(PreparedImagePlan {
+            top: self.top,
+            in_place_candidate: self.in_place_candidate,
+            base_sid: self.base_sid,
+            reused: self.reused,
+            ids: self.prefix_ids,
+            final_spans: self.prefix_spans,
+        })
+    }
+}
+
+impl SessionTable {
+    /// Phase 1 (under brief lock): find the best matching session prefix for a prompt with
+    /// `new_images` = `[(rows, hash)]` in placeholder order, without tokenizing the tail or
+    /// mutating the table.
+    pub fn snapshot_prefix(&self, text: &str, new_images: &[(u32, u64)], tok: &Tokenizer) -> Result<ImagePrefixSnap, String> {
         let mut req_imgs: Vec<(usize, usize, u32, u64)> = Vec::with_capacity(new_images.len());
         if !new_images.is_empty() {
             let ph = crate::encoding::IMAGE_PLACEHOLDER;
@@ -342,8 +405,7 @@ impl SessionTable {
             }
         }
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
-        // Pick cut point and build expanded ids BEFORE mutating or evicting any session.
-        let (in_place_sid, base_sid, reused, mut ids, cut, mut final_spans, prefix_imgs) = match best {
+        let (in_place_candidate, base_sid, reused, prefix_ids, cut, prefix_spans, prefix_imgs) = match best {
             None => (None, 0u64, 0usize, Vec::new(), 0usize, Vec::with_capacity(req_imgs.len()), 0usize),
             Some((sid, mut shared)) => {
                 while !text.is_char_boundary(shared) {
@@ -384,40 +446,29 @@ impl SessionTable {
                 }
             }
         };
+        Ok(ImagePrefixSnap { req_imgs, top, in_place_candidate, base_sid, reused, prefix_ids, cut, prefix_spans, prefix_imgs })
+    }
 
-        let tail_raw = tok.encode_parallel(&text[cut..], threads);
-        if prefix_imgs < req_imgs.len() {
-            let tail_rows: Vec<u32> = req_imgs[prefix_imgs..].iter().map(|x| x.2).collect();
-            let (tail_exp, tail_starts) = crate::vision::expand(&tail_raw, &tail_rows)?;
-            let base_tok = ids.len();
-            for (&(b0, b1, rows, hash), local_start) in req_imgs[prefix_imgs..].iter().zip(tail_starts.into_iter()) {
-                final_spans.push(ImageSpanMeta {
-                    byte_start: b0,
-                    byte_end: b1,
-                    token_start: base_tok + local_start as usize,
-                    rows,
-                    hash,
-                });
-            }
-            ids.extend(tail_exp);
-        } else {
-            ids.extend(tail_raw);
-        }
-
-        if let Some(ctx) = max_ctx {
-            if ids.len() >= ctx {
-                return Err(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len()));
-            }
-        }
-
+    /// Phase 3 (under brief lock): reserve the session for a prepared plan without evicting idle
+    /// sessions yet. Call `evict_after_keep(plan.session_id)` once a kept submit succeeds, or
+    /// `cancel_reservation(plan.session_id)` if the request is cancelled or downgraded.
+    pub fn reserve_image_plan(&mut self, prep: PreparedImagePlan) -> (Plan, Vec<ImageSpanMeta>) {
         self.clock += 1;
-        let session_id = in_place_sid.unwrap_or_else(|| self.new_id());
-        let mut plan = Plan { session_id, base_session_id: base_sid, reused, ids, matched: 0, shared: 0, common: 0 };
-        if let Some((sid, n)) = top {
-            plan.matched = sid;
-            plan.shared = n;
-            let s = &self.sessions[&sid].ids;
-            plan.common = s.iter().zip(&plan.ids).take_while(|(a, b)| a == b).count();
+        let (session_id, base_session_id) = match prep.in_place_candidate {
+            Some(sid) if self.sessions.get(&sid).is_some_and(|s| !s.busy) => (sid, 0),
+            Some(sid) if self.sessions.contains_key(&sid) => (self.new_id(), sid),
+            _ => {
+                let base = if prep.base_sid != 0 && self.sessions.contains_key(&prep.base_sid) { prep.base_sid } else { 0 };
+                (self.new_id(), base)
+            }
+        };
+        let mut plan = Plan { session_id, base_session_id, reused: prep.reused, ids: prep.ids, matched: 0, shared: 0, common: 0 };
+        if let Some((sid, n)) = prep.top {
+            if let Some(s) = self.sessions.get(&sid) {
+                plan.matched = sid;
+                plan.shared = n;
+                plan.common = s.ids.iter().zip(&plan.ids).take_while(|(a, b)| a == b).count();
+            }
         }
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
@@ -433,7 +484,33 @@ impl SessionTable {
         s.busy = true;
         s.last_used = clock;
         s.t_used = unix_now();
-        let released = self.evict(plan.session_id);
+        (plan, prep.final_spans)
+    }
+
+    /// Evict idle sessions over the table limits after a kept submit has succeeded.
+    pub fn evict_after_keep(&mut self, keep: u64) -> Vec<u64> {
+        self.evict(keep)
+    }
+}
+
+impl SessionTable {
+    /// Choose the session, expanded token ids, and image span metadata for a prompt that may carry
+    /// images (`new_images` = `[(rows, hash)]` in placeholder order). Matches existing sessions on
+    /// both text AND image content hashes so identical placeholder tokens never alias different images.
+    /// When `max_ctx` is `Some(ctx)` and the expanded prompt reaches `ctx`, returns `Err` without
+    /// mutating or evicting any existing session.
+    pub fn plan_with_images(
+        &mut self,
+        text: &str,
+        new_images: &[(u32, u64)],
+        max_ctx: Option<usize>,
+        tok: &Tokenizer,
+        threads: usize,
+    ) -> Result<(Plan, Vec<u64>, Vec<ImageSpanMeta>), String> {
+        let snap = self.snapshot_prefix(text, new_images, tok)?;
+        let prep = snap.expand_tail(text, max_ctx, tok, threads)?;
+        let (plan, final_spans) = self.reserve_image_plan(prep);
+        let released = self.evict_after_keep(plan.session_id);
         Ok((plan, released, final_spans))
     }
 
@@ -733,5 +810,18 @@ mod tests {
         assert_eq!(plan5.base_session_id, plan1.session_id);
         assert!(plan5.reused <= spans2[0].token_start, "must NEVER reuse across different image hash (reused={}, imgA={})", plan5.reused, spans2[0].token_start);
         assert_eq!(spans5[0].hash, 0xCC);
+        t.cancel_reservation(plan5.session_id);
+        assert!(!t.sessions.contains_key(&plan5.session_id), "cancelling a new reservation removes the empty entry");
+
+        // Deferred eviction + cancel_reservation on an existing session: reserving does not evict
+        // until evict_after_keep, and cancelling restores busy=false on the existing session.
+        let snap_existing = t.snapshot_prefix(&p4, &[(5, 0xAA), (4, 0xBB)], &tok).unwrap();
+        let prep_existing = snap_existing.expand_tail(&p4, None, &tok, 1).unwrap();
+        let (plan_existing, _) = t.reserve_image_plan(prep_existing);
+        assert_eq!(plan_existing.session_id, plan1.session_id);
+        assert!(t.sessions[&plan1.session_id].busy);
+        t.cancel_reservation(plan_existing.session_id);
+        assert!(t.sessions.contains_key(&plan1.session_id));
+        assert!(!t.sessions[&plan1.session_id].busy);
     }
 }

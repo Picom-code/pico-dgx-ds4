@@ -1021,13 +1021,12 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         let app2 = app.clone();
         let text = p.prompt.clone();
         tokio::task::spawn_blocking(move || {
-            let mut t = app2.sessions.lock().unwrap();
-            let (plan, released, img_spans) =
-                t.plan_with_images(&text, &img_specs, Some(ctx), &app2.tok, app2.cfg.tokenize_threads)?;
-            drop(t);
-            for s in released {
-                app2.engine.release(s);
-            }
+            // Snapshot matching prefix under a brief lock, tokenize & expand outside the lock so
+            // unrelated text requests never stall on image prompt tokenization, then reserve without
+            // evicting yet (eviction commits only once a kept submit succeeds).
+            let snap = app2.sessions.lock().unwrap().snapshot_prefix(&text, &img_specs, &app2.tok)?;
+            let prep = snap.expand_tail(&text, Some(ctx), &app2.tok, app2.cfg.tokenize_threads)?;
+            let (plan, img_spans) = app2.sessions.lock().unwrap().reserve_image_plan(prep);
             let guard = SessionGuard { app: app2, session_id: plan.session_id };
             Ok::<_, String>((plan, img_spans, guard))
         })
@@ -1055,7 +1054,16 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prediction: Vec::new(),
     };
     let (req_id, rx, kept) = app.engine.submit_checked(submit).map_err(unavailable)?;
-    let session_id = if kept { guard.disarm() } else { 0 };
+    let session_id = if kept {
+        let sid = guard.disarm();
+        let released = app.sessions.lock().unwrap().evict_after_keep(sid);
+        for s in released {
+            app.engine.release(s);
+        }
+        sid
+    } else {
+        0
+    };
     drop(guard);
     eprintln!(
         "req {req_id} images: {n_images} ({n_rows} rows, {cache_hits} cached), encoder {encoder_ms:.0} ms; plan: {}",

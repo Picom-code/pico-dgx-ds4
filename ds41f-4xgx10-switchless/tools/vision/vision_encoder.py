@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from collections import OrderedDict
+from contextlib import nullcontext
 import threading
 import time
 from pathlib import Path
@@ -89,9 +90,10 @@ _model = None
 _lock = threading.Lock()
 _cache_lock = threading.Lock()
 _video_lock = threading.Lock()
-# Cap concurrent handlers retaining fetched raw image bytes (each <= --max-bytes, default 32 MiB)
-# while waiting for the GPU encode lock so memory stays bounded under high concurrency.
-_fetch_sem = threading.Semaphore(max(1, int(os.environ.get("VISION_MAX_INFLIGHT_FETCHES", "4"))))
+# Serialize non-empty image batches across encode + reply transmission so concurrent requests cannot
+# accumulate multiple 40k-row (~391 MiB) reply buffers at once. All-hit limit checks (images=[])
+# bypass this lock and run lock-free in sub-millisecond time.
+_batch_lock = threading.Lock()
 _last = time.time()
 # Bounded SHA-256 LRU cache of encoded image spans: sha256(raw) -> (rows, hash64, grid, blob_bytes)
 _cache_max_bytes = max(0, int(os.environ.get("VISION_CACHE_MB", "512"))) << 20
@@ -372,18 +374,17 @@ def handle(req):
     hits = 0
     for k, r in enumerate(recs, cached_images + 1):
         t0 = time.time()
-        with _fetch_sem:
-            raw = fetch(r)
-            raw_len = len(raw)
-            sha = hashlib.sha256(raw).digest()
-            cached = _cache_get(sha)
-            if cached is not None:
-                rows, h64, g, blob = cached
-                was_hit = True
-            else:
-                with _lock:
-                    rows, h64, g, blob, was_hit = _encode_uncached(raw, sha, total, limit, k, total_images)
-            del raw
+        raw = fetch(r)
+        raw_len = len(raw)
+        sha = hashlib.sha256(raw).digest()
+        cached = _cache_get(sha)
+        if cached is not None:
+            rows, h64, g, blob = cached
+            was_hit = True
+        else:
+            with _lock:
+                rows, h64, g, blob, was_hit = _encode_uncached(raw, sha, total, limit, k, total_images)
+        del raw
         total += rows
         if total > limit:
             raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
@@ -423,37 +424,47 @@ class H(socketserver.BaseRequestHandler):
                 return
             try:
                 req = json.loads(recv_exact(s, n))
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {
-                        "ok": True,
-                        "images": imgs,
+            except Exception as e:  # noqa: BLE001
+                log("error:", repr(e))
+                hdr = {"ok": False, "error": str(e)[:500], "max_rows": a.max_rows, "max_images": a.max_images, "instance_id": _instance_id}
+                j = json.dumps(hdr).encode()
+                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", 0))
+                continue
+            needs_batch = isinstance(req, dict) and "videos" not in req and bool(req.get("images"))
+            with (_batch_lock if needs_batch else nullcontext()):
+                try:
+                    if "videos" in req:
+                        try:
+                            hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
+                        except MediaError:
+                            raise
+                        except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                            log("video error:", repr(e))
+                            raise MediaError("the video could not be processed") from e
+                    else:
+                        imgs, data = handle(req)
+                        hdr = {
+                            "ok": True,
+                            "images": imgs,
+                            "max_rows": a.max_rows,
+                            "max_images": a.max_images,
+                            "instance_id": _instance_id,
+                        }
+                except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+                    log("error:", repr(e))
+                    hdr, data = {
+                        "ok": False,
+                        "error": str(e)[:500],
                         "max_rows": a.max_rows,
                         "max_images": a.max_images,
                         "instance_id": _instance_id,
-                    }
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
-                log("error:", repr(e))
-                hdr, data = {
-                    "ok": False,
-                    "error": str(e)[:500],
-                    "max_rows": a.max_rows,
-                    "max_images": a.max_images,
-                    "instance_id": _instance_id,
-                }, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+                    }, b""
+                    if isinstance(e, TooManyRows):
+                        hdr["code"] = "too_many_rows"
+                _last = time.time()
+                j = json.dumps(hdr).encode()
+                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+                del data
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
