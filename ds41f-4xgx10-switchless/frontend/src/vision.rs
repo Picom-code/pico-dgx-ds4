@@ -428,8 +428,11 @@ impl ImageCache {
         }
     }
 
-    fn get(&self, key: &[u8; 32]) -> Option<CachedImage> {
+    fn get_for_instance(&self, expected: &str, key: &[u8; 32]) -> Option<CachedImage> {
         let mut g = self.inner.lock().unwrap();
+        if g.encoder_instance_id.as_deref() != Some(expected) {
+            return None;
+        }
         g.clock += 1;
         let c = g.clock;
         let entry = g.map.get_mut(key)?;
@@ -493,12 +496,9 @@ pub async fn encode_cached(
 
     for rec in records {
         let key = if cache_enabled { inline_cache_key(rec) } else { None };
-        if let Some(k) = key {
-            if let Some(hit) = cache.get(&k) {
+        if let (Some(expected), Some(k)) = (expected_instance.as_deref(), key) {
+            if let Some(hit) = cache.get_for_instance(expected, &k) {
                 cached_rows += hit.rows as usize;
-                if cached_rows > dsfront_max_rows {
-                    return Err(too_many_rows(dsfront_max_rows, cached_rows));
-                }
                 slots.push(Some(hit));
                 keys.push(Some(k));
                 hits += 1;
@@ -510,17 +510,13 @@ pub async fn encode_cached(
         miss_recs.push(rec);
     }
 
-    // Try the partial/all-hit path only when we have a known live encoder instance_id. It sends
-    // only borrowed miss records plus `(cached_images, cached_rows)` so the live encoder enforces
-    // its current caps before running ViT on any miss and on all-hit requests (`miss_recs` empty).
-    // If the encoder restarted (instance_id changed) or rolled back to a legacy encoder (no meta),
-    // invalidate cached entries and fall through to the full-request path so every image is
-    // revalidated against the new encoder's limits (--max-bytes, --max-rows, --max-images).
-    if hits > 0 {
+    // Try the partial/all-hit path only when we have a known live encoder instance_id and cached
+    // row counts fit under dsfront's cap. If cached counts would exceed dsfront's cap (e.g. a
+    // restarted encoder now produces fewer rows per image), skip directly to the full-request path
+    // so the live encoder confirms its generation and row counts before anything is rejected.
+    let fits_local_rows = cached_rows <= dsfront_max_rows && (miss_recs.is_empty() || cached_rows < dsfront_max_rows);
+    if hits > 0 && fits_local_rows {
         if let Some(expected) = expected_instance {
-            if !miss_recs.is_empty() && cached_rows >= dsfront_max_rows {
-                return Err(format!("at most {dsfront_max_rows} image tokens per request (--max-image-rows)"));
-            }
             match encode_with_limits(addr, &miss_recs, timeout, dsfront_max_rows, hits, cached_rows).await {
                 Ok((miss_enc, Some(meta))) if meta.instance_id == expected => {
                     if records.len() > MAX_IMAGES.min(meta.max_images) {

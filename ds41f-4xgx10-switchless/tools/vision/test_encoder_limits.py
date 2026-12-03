@@ -197,6 +197,15 @@ class EmbeddingCacheTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             enc.handle({"images": [], "cached_images": enc.a.max_images + 1, "cached_rows": 10, "max_rows": 200})
 
+    def test_span_hash_reflects_embedding_bytes_not_only_raw_image(self):
+        enc1 = load_encoder(max_rows=100, cache_mb=0)
+        enc2 = load_encoder(max_rows=100, cache_mb=0)
+        enc2.encode = lambda patches, types, grid: (torch.ones((types.numel(), 8), dtype=torch.bfloat16), grid)
+        out1, _ = enc1.handle({"images": [image(30)]})
+        out2, _ = enc2.handle({"images": [image(30)]})
+        self.assertEqual(out1[0]["rows"], out2[0]["rows"])
+        self.assertNotEqual(out1[0]["hash"], out2[0]["hash"])
+
 
 if __name__ == "__main__":
     unittest.main()

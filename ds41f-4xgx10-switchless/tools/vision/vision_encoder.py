@@ -89,6 +89,9 @@ _model = None
 _lock = threading.Lock()
 _cache_lock = threading.Lock()
 _video_lock = threading.Lock()
+# Cap concurrent handlers retaining fetched raw image bytes (each <= --max-bytes, default 32 MiB)
+# while waiting for the GPU encode lock so memory stays bounded under high concurrency.
+_fetch_sem = threading.Semaphore(max(1, int(os.environ.get("VISION_MAX_INFLIGHT_FETCHES", "4"))))
 _last = time.time()
 # Bounded SHA-256 LRU cache of encoded image spans: sha256(raw) -> (rows, hash64, grid, blob_bytes)
 _cache_max_bytes = max(0, int(os.environ.get("VISION_CACHE_MB", "512"))) << 20
@@ -321,12 +324,14 @@ def _cache_put(sha, entry):
 def _encode_uncached(raw, sha, total, limit, k, total_images):
     """Run measure + ViT encode while holding _lock, returning only CPU data so no GPU tensors
     survive past the lock block."""
+    global _last
     cached = _cache_get(sha)
     if cached is not None:
         rows, h64, g, blob = cached
         if total + rows > limit:
             raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                               % (limit, k, total_images, total + rows))
+        _last = time.time()
         return rows, h64, g, blob, True
     patches, types, grid = measure(raw)
     nrows = types.numel()
@@ -338,8 +343,11 @@ def _encode_uncached(raw, sha, total, limit, k, total_images):
     torch.cuda.synchronize()
     blob = span.view(torch.int16).cpu().numpy().tobytes()
     rows = span.shape[0]
-    h64 = int.from_bytes(sha[:8], "little")
+    # Key KV-prefix reuse by the exact bf16 embedding bytes, not the raw source image, so any
+    # change in encoder weights or preprocessing never aliases an older KV prefix.
+    h64 = int.from_bytes(hashlib.sha256(blob).digest()[:8], "little")
     _cache_put(sha, (rows, h64, g, blob))
+    _last = time.time()
     return rows, h64, g, blob, False
 
 
@@ -361,30 +369,29 @@ def handle(req):
     hits = 0
     for k, r in enumerate(recs, cached_images + 1):
         t0 = time.time()
-        raw = fetch(r)
-        sha = hashlib.sha256(raw).digest()
-        cached = _cache_get(sha)
-        if cached is not None:
-            rows, h64, g, blob = cached
-            total += rows
-            if total > limit:
-                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, total_images, total))
-            blobs.append(blob)
-            ms = 1e3 * (time.time() - t0)
-            out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
-            hits += 1
-            continue
-        with _lock:
-            rows, h64, g, blob, was_hit = _encode_uncached(raw, sha, total, limit, k, total_images)
+        with _fetch_sem:
+            raw = fetch(r)
+            raw_len = len(raw)
+            sha = hashlib.sha256(raw).digest()
+            cached = _cache_get(sha)
+            if cached is not None:
+                rows, h64, g, blob = cached
+                was_hit = True
+            else:
+                with _lock:
+                    rows, h64, g, blob, was_hit = _encode_uncached(raw, sha, total, limit, k, total_images)
+            del raw
         total += rows
+        if total > limit:
+            raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                              % (limit, k, total_images, total))
         ms = 1e3 * (time.time() - t0)
         blobs.append(blob)
-        out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+        out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": raw_len})
         if was_hit:
             hits += 1
         else:
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+            log(f"image {raw_len} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
     if hits:
         log(f"cache hit {hits}/{len(recs)} images ({_cache_bytes / 1048576:.1f} MiB resident)")
     return out, b"".join(blobs)

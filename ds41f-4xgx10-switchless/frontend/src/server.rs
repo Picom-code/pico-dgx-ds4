@@ -998,21 +998,42 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         });
     }
 
+    struct SessionGuard {
+        app: Arc<App>,
+        session_id: u64,
+    }
+    impl SessionGuard {
+        fn disarm(&mut self) -> u64 {
+            std::mem::take(&mut self.session_id)
+        }
+    }
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            if self.session_id != 0 {
+                self.app.sessions.lock().unwrap().abandon(self.session_id);
+            }
+        }
+    }
+
     let img_specs: Vec<(u32, u64)> = enc.rows.iter().copied().zip(enc.hashes.iter().copied()).collect();
-    let (plan, released, img_spans) = {
+    let (plan, img_spans, mut guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         tokio::task::spawn_blocking(move || {
             let mut t = app2.sessions.lock().unwrap();
-            t.plan_with_images(&text, &img_specs, Some(ctx), &app2.tok, app2.cfg.tokenize_threads)
+            let (plan, released, img_spans) =
+                t.plan_with_images(&text, &img_specs, Some(ctx), &app2.tok, app2.cfg.tokenize_threads)?;
+            drop(t);
+            for s in released {
+                app2.engine.release(s);
+            }
+            let guard = SessionGuard { app: app2, session_id: plan.session_id };
+            Ok::<_, String>((plan, img_spans, guard))
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
         .map_err(bad)?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
     let starts: Vec<u32> = img_spans.iter().map(|s| s.token_start as u32).collect();
     let submit = Submit {
@@ -1032,19 +1053,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)),
         prediction: Vec::new(),
     };
-    let (req_id, rx, kept) = match app.engine.submit_checked(submit) {
-        Ok(x) => x,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
-            return Err(unavailable(e));
-        }
-    };
-    let session_id = if kept {
-        plan.session_id
-    } else {
-        app.sessions.lock().unwrap().abandon(plan.session_id);
-        0
-    };
+    let (req_id, rx, kept) = app.engine.submit_checked(submit).map_err(unavailable)?;
+    let session_id = if kept { guard.disarm() } else { 0 };
+    drop(guard);
     eprintln!(
         "req {req_id} images: {n_images} ({n_rows} rows, {cache_hits} cached), encoder {encoder_ms:.0} ms; plan: {}",
         if kept { plan.describe(p.prompt.len()) } else { "(not kept)".into() }
