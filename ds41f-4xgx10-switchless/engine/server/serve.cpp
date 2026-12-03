@@ -669,7 +669,7 @@ class Server {
     std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
     int old = 0, before = 0;
     for (auto it = sess_.begin(); it != sess_.end();) {
-      if (wall - it->second.t_used > o_.keep_age_s) {
+      if (wall - it->second.t_used > o_.keep_age_s || !it->second.img_spans.empty()) {
         v.push_back({kStFree, it->second.h, 0, 0});
         it = sess_.erase(it);
         ++old;

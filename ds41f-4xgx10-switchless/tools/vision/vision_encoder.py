@@ -361,8 +361,8 @@ def handle(req):
             torch.cuda.synchronize()
             blob = span.view(torch.int16).cpu().numpy().tobytes()
             rows = span.shape[0]
-        h64 = int.from_bytes(sha[:8], "little")
-        _cache_put(sha, (rows, h64, g, blob))
+            h64 = int.from_bytes(sha[:8], "little")
+            _cache_put(sha, (rows, h64, g, blob))
         ms = 1e3 * (time.time() - t0)
         blobs.append(blob)
         out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
@@ -405,7 +405,7 @@ class H(socketserver.BaseRequestHandler):
                         raise MediaError("the video could not be processed") from e
                 else:
                     imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
+                    hdr = {"ok": True, "images": imgs, "max_rows": a.max_rows, "max_images": a.max_images}
             except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
                 log("error:", repr(e))
                 hdr, data = {"ok": False, "error": str(e)[:500]}, b""
