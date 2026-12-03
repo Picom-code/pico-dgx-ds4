@@ -923,7 +923,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     };
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let (enc, cache_hits) = crate::vision::encode_cached(&app.image_cache, &addr, &p.images, image_timeout, app.cfg.max_image_rows)
+    let (enc, cache_hits, embedding_hashed) = crate::vision::encode_cached(&app.image_cache, &addr, &p.images, image_timeout, app.cfg.max_image_rows)
         .await
         .map_err(|e| if crate::vision::is_request_error(&e) { bad(e) } else { unavailable(e) })?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
@@ -937,9 +937,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stop_ids.push(info.eos_id);
     }
 
-    // Require engine support (HELLO_IMAGE_REUSE) before sending KEEP | IMAGES so a frontend-only
-    // upgrade against an older engine safely falls back to one-shot (not kept) image sessions.
-    if info.features & crate::protocol::HELLO_IMAGE_REUSE == 0 {
+    // Require both engine support (HELLO_IMAGE_REUSE) and embedding-hashed spans from the vision
+    // encoder before sending KEEP | IMAGES so mixed-version deployments safely fall back to
+    // one-shot (not kept) image sessions.
+    if (info.features & crate::protocol::HELLO_IMAGE_REUSE) == 0 || !embedding_hashed {
         let ids = {
             let (app2, text) = (app.clone(), p.prompt.clone());
             tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))

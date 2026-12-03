@@ -267,33 +267,39 @@ async fn encode_with_limits<T: serde::Serialize>(
 }
 
 
-/// Pure-Rust FIPS 180-4 SHA-256 (zero external crates) for content-keying inline images.
-fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let total_len: usize = parts.iter().map(|p| p.len()).sum();
-    let bit_len = (total_len as u64).wrapping_mul(8);
-    let mut buf = Vec::with_capacity(((total_len + 9 + 63) / 64) * 64);
-    for p in parts {
-        buf.extend_from_slice(p);
+/// Streaming pure-Rust FIPS 180-4 SHA-256 (zero external crates, zero heap copies) for
+/// content-keying inline images directly from their borrowed slices.
+struct Sha256 {
+    h: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Sha256 {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
     }
-    buf.push(0x80);
-    while buf.len() % 64 != 56 {
-        buf.push(0);
-    }
-    buf.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in buf.chunks_exact(64) {
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
@@ -303,7 +309,7 @@ fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -318,11 +324,56 @@ fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
             *hv = hv.wrapping_add(x);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, &v) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                Self::compress(&mut self.h, &self.block);
+                self.block_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            Self::compress(&mut self.h, chunk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
+        }
     }
-    out
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            Self::compress(&mut self.h, &self.block);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &self.block);
+        let mut out = [0u8; 32];
+        for (i, &v) in self.h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut s = Sha256::new();
+    for p in parts {
+        s.update(p);
+    }
+    s.finalize()
 }
 
 #[cfg(test)]
@@ -465,6 +516,19 @@ impl ImageCache {
     }
 }
 
+/// Cap concurrent inline-image SHA-256 passes running off the Tokio async reactor.
+static HASH_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn compute_inline_keys(records: &[Value]) -> Vec<Option<[u8; 32]>> {
+    let _permit = HASH_SEM.acquire().await.unwrap();
+    let compute = || records.iter().map(inline_cache_key).collect();
+    if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(compute)
+    } else {
+        compute()
+    }
+}
+
 /// Encode `records` using `cache` for inline images, calling the vision encoder only for misses
 /// (and a lightweight limit check when every image hits, so the live encoder always enforces its
 /// current `max_images`/`max_rows` caps before running the ViT or serving cache hits). When the
@@ -472,41 +536,39 @@ impl ImageCache {
 /// entries are invalidated and the full request is sent so all encoder limits (`--max-bytes`,
 /// `--max-rows`, `--max-images`) are revalidated. Borrows miss records without cloning, copies
 /// misses directly from the encoder reply into the payload before allocating cache entries, and
-/// reuses the reply buffer on the full-request path. Returns `(Encoded, cache_hits)`.
+/// reuses the reply buffer on the full-request path. Returns `(Encoded, cache_hits, embedding_hashed)`,
+/// where `embedding_hashed` is `true` only when the live encoder confirmed embedding-based span hashes.
 pub async fn encode_cached(
     cache: &ImageCache,
     addr: &str,
     records: &[Value],
     timeout: Duration,
     max_rows: usize,
-) -> Result<(Encoded, usize), String> {
+) -> Result<(Encoded, usize, bool), String> {
     if records.is_empty() || records.len() > MAX_IMAGES {
         return Err(format!("at most {MAX_IMAGES} images per request"));
     }
     let dsfront_max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
     let cache_max_bytes = cache.max_bytes();
     let cache_enabled = cache_max_bytes > 0;
-    let expected_instance = cache.instance_id();
     let t0 = Instant::now();
+    let keys = if cache_enabled { compute_inline_keys(records).await } else { vec![None; records.len()] };
+    let expected_instance = cache.instance_id();
     let mut slots: Vec<Option<CachedImage>> = Vec::with_capacity(records.len());
-    let mut keys: Vec<Option<[u8; 32]>> = Vec::with_capacity(records.len());
     let mut miss_recs: Vec<&Value> = Vec::new();
     let mut cached_rows: usize = 0;
     let mut hits: usize = 0;
 
-    for rec in records {
-        let key = if cache_enabled { inline_cache_key(rec) } else { None };
+    for (rec, &key) in records.iter().zip(keys.iter()) {
         if let (Some(expected), Some(k)) = (expected_instance.as_deref(), key) {
             if let Some(hit) = cache.get_for_instance(expected, &k) {
                 cached_rows += hit.rows as usize;
                 slots.push(Some(hit));
-                keys.push(Some(k));
                 hits += 1;
                 continue;
             }
         }
         slots.push(None);
-        keys.push(key);
         miss_recs.push(rec);
     }
 
@@ -568,7 +630,7 @@ pub async fn encode_cached(
                         let bytes = Arc::new(data[off..off + len].to_vec());
                         cache.put_for_instance(&expected, k, CachedImage { rows: r, hash: h, bytes });
                     }
-                    return Ok((Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, hits));
+                    return Ok((Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, hits, true));
                 }
                 Ok((_, Some(meta))) => {
                     // Encoder restarted: flush stale cache entries and revalidate the full request.
@@ -592,6 +654,10 @@ pub async fn encode_cached(
             }
         }
     }
+
+    // Release any cached embedding references before fetching a full replacement so stale rows
+    // do not stay resident alongside the new encoder reply.
+    drop(slots);
 
     // Zero-copy full-request path (cold cache, all-URL requests, cache disabled, encoder restart, or legacy encoder).
     let (enc, meta) = match encode_with_limits(addr, records, timeout, dsfront_max_rows, 0, 0).await {
@@ -622,7 +688,7 @@ pub async fn encode_cached(
             }
         }
     }
-    Ok((enc, 0))
+    Ok((enc, 0, live_instance.is_some()))
 }
 
 /// The prompt's ids with each placeholder expanded into its image's span, and the spans' starts.
@@ -911,6 +977,16 @@ pub(crate) mod tests {
         let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         assert_eq!(hex(sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // 56-byte two-block padding boundary + split across parts
+        let v56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let want56 = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert_eq!(hex(sha256(v56)), want56);
+        assert_eq!(hex(sha256_parts(&[&v56[..2], &v56[2..31], &v56[31..]])), want56);
+        // 112-byte multi-block vector split across unaligned parts
+        let v112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let want112 = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1";
+        assert_eq!(hex(sha256(v112)), want112);
+        assert_eq!(hex(sha256_parts(&[&v112[..3], &v112[3..70], &v112[70..]])), want112);
     }
 
     fn reply_with_limits(rows: &[u32], max_rows: usize, max_images: usize) -> Value {
@@ -966,15 +1042,15 @@ pub(crate) mod tests {
 
         // First call: 2 misses; encoder advertises its live limits
         let (addr1, enc1) = fake_encoder(reply_with_limits(&[3, 4], 40_000, 100), true).await;
-        let (e1, h1) = encode_cached(&cache, &addr1, &[r1.clone(), r2.clone()], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!(h1, 0);
+        let (e1, h1, eh1) = encode_cached(&cache, &addr1, &[r1.clone(), r2.clone()], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
+        assert_eq!((h1, eh1), (0, true));
         assert_eq!(e1.rows, vec![3, 4]);
         assert_eq!(enc1.await.unwrap()["images"].as_array().unwrap().len(), 2);
 
         // Second call: r1 & r2 cached, only r3 sent with cached_images=2, cached_rows=7
         let (addr2, enc2) = fake_encoder(reply_with_limits(&[5], 40_000, 100), true).await;
-        let (e2, h2) = encode_cached(&cache, &addr2, &[r1.clone(), r2.clone(), r3.clone()], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!(h2, 2);
+        let (e2, h2, eh2) = encode_cached(&cache, &addr2, &[r1.clone(), r2.clone(), r3.clone()], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
+        assert_eq!((h2, eh2), (2, true));
         assert_eq!(e2.rows, vec![3, 4, 5]);
         let sent2 = enc2.await.unwrap();
         assert_eq!(sent2["images"], json!([r3]));
@@ -983,8 +1059,8 @@ pub(crate) mod tests {
 
         // Third call: all 3 cached -> sends lightweight images=[] limit check (cached_images=3, cached_rows=12)
         let (addr3, enc3) = fake_encoder(reply_with_limits(&[], 40_000, 100), true).await;
-        let (e3, h3) = encode_cached(&cache, &addr3, &[r1, r2, r3], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!(h3, 3);
+        let (e3, h3, eh3) = encode_cached(&cache, &addr3, &[r1, r2, r3], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
+        assert_eq!((h3, eh3), (3, true));
         assert_eq!(e3.rows, vec![3, 4, 5]);
         assert_eq!(e3.data, e2.data);
         let sent3 = enc3.await.unwrap();
@@ -999,16 +1075,16 @@ pub(crate) mod tests {
         let r1 = json!({"url": "data:image/png;base64,LEG_ONE"});
         let r2 = json!({"url": "data:image/png;base64,LEG_TWO"});
 
-        // Legacy encoder omits max_rows / max_images
+        // Legacy encoder omits max_rows / max_images -> embedding_hashed is false (no KV reuse)
         let (addr1, enc1) = fake_encoder(reply_with_rows(&[3]), true).await;
-        let (_, h1) = encode_cached(&cache, &addr1, &[r1.clone()], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!(h1, 0);
+        let (_, h1, eh1) = encode_cached(&cache, &addr1, &[r1.clone()], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
+        assert_eq!((h1, eh1), (0, false));
         assert_eq!(enc1.await.unwrap()["images"].as_array().unwrap().len(), 1);
 
         // Even though r1 is cached, legacy encoder receives both r1 and r2 so its own caps apply
         let (addr2, enc2) = fake_encoder(reply_with_rows(&[3, 4]), true).await;
-        let (e2, h2) = encode_cached(&cache, &addr2, &[r1, r2], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
-        assert_eq!(h2, 0);
+        let (e2, h2, eh2) = encode_cached(&cache, &addr2, &[r1, r2], T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap();
+        assert_eq!((h2, eh2), (0, false));
         assert_eq!(e2.rows, vec![3, 4]);
         let sent2 = enc2.await.unwrap();
         assert_eq!(sent2["images"].as_array().unwrap().len(), 2);
@@ -1048,8 +1124,8 @@ pub(crate) mod tests {
         // Encoder instance "inst-1" advertises max_rows=100, max_images=2
         let reply1 = json!({"ok": true, "max_rows": 100, "max_images": 2, "instance_id": "inst-1", "images": [{"rows": 60, "hash": 11}]});
         let (addr1, _enc1) = fake_encoder(reply1, true).await;
-        let (_, h1) = encode_cached(&cache, &addr1, &[r1.clone()], T, 200).await.unwrap();
-        assert_eq!(h1, 0);
+        let (_, h1, eh1) = encode_cached(&cache, &addr1, &[r1.clone()], T, 200).await.unwrap();
+        assert_eq!((h1, eh1), (0, true));
 
         // Warm request with 3 images sends cached_images=1 + 2 misses -> live encoder rejects with max_images=2
         let reject_imgs = json!({"ok": false, "max_rows": 100, "max_images": 2, "instance_id": "inst-1", "error": "between 1 and 2 images per request"});
@@ -1088,14 +1164,14 @@ pub(crate) mod tests {
 
         // Encoder restarts as "inst-3" with raised caps (max_rows=500, max_images=10): full request succeeds
         let (addr3, _enc3) = fake_encoder(reply_with_meta(&[60, 60, 60], 500, 10, "inst-3"), true).await;
-        let (enc_ok, h3) = encode_cached(&cache, &addr3, &[r1.clone(), r2.clone(), r3.clone()], T, 200).await.unwrap();
-        assert_eq!(h3, 0);
+        let (enc_ok, h3, eh3) = encode_cached(&cache, &addr3, &[r1.clone(), r2.clone(), r3.clone()], T, 200).await.unwrap();
+        assert_eq!((h3, eh3), (0, true));
         assert_eq!(enc_ok.rows, vec![60, 60, 60]);
 
         // Subsequent warm request against "inst-3" serves all 3 from cache after 0-image live check
         let (addr4, enc4) = fake_encoder(reply_with_meta(&[], 500, 10, "inst-3"), true).await;
-        let (enc_warm, h4) = encode_cached(&cache, &addr4, &[r1, r2, r3], T, 200).await.unwrap();
-        assert_eq!(h4, 3);
+        let (enc_warm, h4, eh4) = encode_cached(&cache, &addr4, &[r1, r2, r3], T, 200).await.unwrap();
+        assert_eq!((h4, eh4), (3, true));
         assert_eq!(enc_warm.rows, vec![60, 60, 60]);
         assert_eq!(enc4.await.unwrap()["images"], json!([]));
     }
