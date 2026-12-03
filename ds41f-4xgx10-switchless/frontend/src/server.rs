@@ -1021,10 +1021,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         let app2 = app.clone();
         let text = p.prompt.clone();
         tokio::task::spawn_blocking(move || {
-            // Snapshot matching prefix under a brief lock, tokenize & expand outside the lock so
-            // unrelated text requests never stall on image prompt tokenization, then reserve without
-            // evicting yet (eviction commits only once a kept submit succeeds).
-            let snap = app2.sessions.lock().unwrap().snapshot_prefix(&text, &img_specs, &app2.tok)?;
+            // Scan added tokens outside the lock, snapshot matching prefix under a brief lock,
+            // tokenize & expand outside the lock so unrelated text requests never stall on image
+            // prompts, then reserve without evicting yet (eviction commits only on kept submit).
+            let added_spans = app2.tok.added_spans(&text);
+            let snap = app2.sessions.lock().unwrap().snapshot_prefix(&text, &img_specs, &added_spans)?;
             let prep = snap.expand_tail(&text, Some(ctx), &app2.tok, app2.cfg.tokenize_threads)?;
             let (plan, img_spans) = app2.sessions.lock().unwrap().reserve_image_plan(prep);
             let guard = SessionGuard { app: app2, session_id: plan.session_id };

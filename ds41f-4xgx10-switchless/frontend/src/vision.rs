@@ -647,10 +647,13 @@ pub async fn encode_cached(
                     cache.sync_instance(Some(&meta.instance_id));
                 }
                 Err((e, None)) => {
-                    cache.sync_instance(None);
                     if !is_request_error(&e) {
+                        // Transport/timeout failure: keep existing cache warm; if the encoder did
+                        // restart, the next request's instance_id check will flush it cleanly.
                         return Err(e);
                     }
+                    // Request error without limit metadata (legacy encoder): flush & resend full.
+                    cache.sync_instance(None);
                 }
             }
         }
@@ -666,8 +669,6 @@ pub async fn encode_cached(
         Err((e, meta)) => {
             if is_request_error(&e) {
                 cache.sync_instance(meta.as_ref().map(|m| m.instance_id.as_str()));
-            } else {
-                cache.sync_instance(None);
             }
             return Err(e);
         }

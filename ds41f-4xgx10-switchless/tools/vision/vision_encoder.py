@@ -463,8 +463,14 @@ class H(socketserver.BaseRequestHandler):
                         hdr["code"] = "too_many_rows"
                 _last = time.time()
                 j = json.dumps(hdr).encode()
-                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
-                del data
+                s.settimeout(30.0)
+                try:
+                    s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+                except OSError:
+                    return
+                finally:
+                    s.settimeout(None)
+                    del data
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):

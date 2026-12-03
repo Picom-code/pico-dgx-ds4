@@ -44,6 +44,9 @@ struct Session {
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
+    /// Incremented whenever the session's recorded history changes, so an async prefix snapshot
+    /// cannot reserve a session in place after a divergent continuation finished on it.
+    rev: u64,
 }
 
 #[derive(Debug)]
@@ -256,7 +259,7 @@ impl SessionTable {
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, images: Vec::new(), prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, images: Vec::new(), prompt_len, busy: false, last_used, t_used, rev: 0 });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -288,7 +291,7 @@ impl SessionTable {
 pub struct ImagePrefixSnap {
     req_imgs: Vec<(usize, usize, u32, u64)>,
     top: Option<(u64, usize)>,
-    in_place_candidate: Option<u64>,
+    in_place_candidate: Option<(u64, u64)>,
     base_sid: u64,
     reused: usize,
     prefix_ids: Vec<u32>,
@@ -300,7 +303,7 @@ pub struct ImagePrefixSnap {
 /// Tokenized and context-checked multimodal plan ready to reserve in `SessionTable`.
 pub struct PreparedImagePlan {
     top: Option<(u64, usize)>,
-    in_place_candidate: Option<u64>,
+    in_place_candidate: Option<(u64, u64)>,
     base_sid: u64,
     reused: usize,
     ids: Vec<u32>,
@@ -355,9 +358,14 @@ impl ImagePrefixSnap {
 
 impl SessionTable {
     /// Phase 1 (under brief lock): find the best matching session prefix for a prompt with
-    /// `new_images` = `[(rows, hash)]` in placeholder order, without tokenizing the tail or
-    /// mutating the table.
-    pub fn snapshot_prefix(&self, text: &str, new_images: &[(u32, u64)], tok: &Tokenizer) -> Result<ImagePrefixSnap, String> {
+    /// `new_images` = `[(rows, hash)]` in placeholder order, using precomputed `added_spans` so
+    /// neither added-token scanning nor tail tokenization holds the shared session mutex.
+    pub fn snapshot_prefix(
+        &self,
+        text: &str,
+        new_images: &[(u32, u64)],
+        added_spans: &[(usize, usize)],
+    ) -> Result<ImagePrefixSnap, String> {
         let mut req_imgs: Vec<(usize, usize, u32, u64)> = Vec::with_capacity(new_images.len());
         if !new_images.is_empty() {
             let ph = crate::encoding::IMAGE_PLACEHOLDER;
@@ -415,7 +423,7 @@ impl SessionTable {
                 // The last cut point within the shared text that is a token boundary of the session
                 // and an edge of an added token in the new text.
                 let mut cut = (0, 0); // (byte position, ids before it)
-                for (a, e) in tok.added_spans(text) {
+                for &(a, e) in added_spans {
                     if a > shared {
                         break;
                     }
@@ -440,7 +448,7 @@ impl SessionTable {
                 }
                 let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
                 if in_place {
-                    (Some(sid), 0u64, cut.1, ids, cut.0, spans, p_imgs)
+                    (Some((sid, s.rev)), 0u64, cut.1, ids, cut.0, spans, p_imgs)
                 } else {
                     (None, sid, cut.1, ids, cut.0, spans, p_imgs)
                 }
@@ -455,8 +463,8 @@ impl SessionTable {
     pub fn reserve_image_plan(&mut self, prep: PreparedImagePlan) -> (Plan, Vec<ImageSpanMeta>) {
         self.clock += 1;
         let (session_id, base_session_id) = match prep.in_place_candidate {
-            Some(sid) if self.sessions.get(&sid).is_some_and(|s| !s.busy) => (sid, 0),
-            Some(sid) if self.sessions.contains_key(&sid) => (self.new_id(), sid),
+            Some((sid, rev)) if self.sessions.get(&sid).is_some_and(|s| !s.busy && s.rev == rev) => (sid, 0),
+            Some((sid, _)) if self.sessions.contains_key(&sid) => (self.new_id(), sid),
             _ => {
                 let base = if prep.base_sid != 0 && self.sessions.contains_key(&prep.base_sid) { prep.base_sid } else { 0 };
                 (self.new_id(), base)
@@ -480,6 +488,7 @@ impl SessionTable {
             busy: false,
             last_used: clock,
             t_used: 0,
+            rev: 0,
         });
         s.busy = true;
         s.last_used = clock;
@@ -507,7 +516,8 @@ impl SessionTable {
         tok: &Tokenizer,
         threads: usize,
     ) -> Result<(Plan, Vec<u64>, Vec<ImageSpanMeta>), String> {
-        let snap = self.snapshot_prefix(text, new_images, tok)?;
+        let added_spans = tok.added_spans(text);
+        let snap = self.snapshot_prefix(text, new_images, &added_spans)?;
         let prep = snap.expand_tail(text, max_ctx, tok, threads)?;
         let (plan, final_spans) = self.reserve_image_plan(prep);
         let released = self.evict_after_keep(plan.session_id);
@@ -572,6 +582,7 @@ impl SessionTable {
         s.images = prompt_images.to_vec();
         s.prompt_len = prompt_text.len();
         s.busy = false;
+        s.rev = s.rev.wrapping_add(1);
     }
 
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
@@ -815,7 +826,8 @@ mod tests {
 
         // Deferred eviction + cancel_reservation on an existing session: reserving does not evict
         // until evict_after_keep, and cancelling restores busy=false on the existing session.
-        let snap_existing = t.snapshot_prefix(&p4, &[(5, 0xAA), (4, 0xBB)], &tok).unwrap();
+        let added4 = tok.added_spans(&p4);
+        let snap_existing = t.snapshot_prefix(&p4, &[(5, 0xAA), (4, 0xBB)], &added4).unwrap();
         let prep_existing = snap_existing.expand_tail(&p4, None, &tok, 1).unwrap();
         let (plan_existing, _) = t.reserve_image_plan(prep_existing);
         assert_eq!(plan_existing.session_id, plan1.session_id);
@@ -823,5 +835,15 @@ mod tests {
         t.cancel_reservation(plan_existing.session_id);
         assert!(t.sessions.contains_key(&plan1.session_id));
         assert!(!t.sessions[&plan1.session_id].busy);
+
+        // Concurrent revision guard: if another request finishes on plan1 while a snapshot is
+        // tokenizing outside the lock, reserving that stale snapshot forks instead of overwriting.
+        let snap_stale = t.snapshot_prefix(&p4, &[(5, 0xAA), (4, 0xBB)], &added4).unwrap();
+        t.finish_with_images(plan1.session_id, &p4, &plan4.ids, &spans4, &tok.encode("Different reply.<｜end▁of▁sentence｜>"), &tok);
+        let prep_stale = snap_stale.expand_tail(&p4, None, &tok, 1).unwrap();
+        let (plan_forked, _) = t.reserve_image_plan(prep_stale);
+        assert_ne!(plan_forked.session_id, plan1.session_id, "stale snapshot must fork after revision change");
+        assert_eq!(plan_forked.base_session_id, plan1.session_id);
+        t.cancel_reservation(plan_forked.session_id);
     }
 }
