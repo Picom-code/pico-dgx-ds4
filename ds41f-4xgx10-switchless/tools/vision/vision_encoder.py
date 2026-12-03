@@ -22,12 +22,15 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
 import socket
 import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
+from contextlib import nullcontext
 import threading
 import time
 from pathlib import Path
@@ -85,8 +88,20 @@ assert args.vision_n_layers > 0
 
 _model = None
 _lock = threading.Lock()
+_cache_lock = threading.Lock()
 _video_lock = threading.Lock()
+# Serialize non-empty image batches across encode + reply transmission so concurrent requests cannot
+# accumulate multiple 40k-row (~391 MiB) reply buffers at once. All-hit limit checks (images=[])
+# bypass this lock and run lock-free in sub-millisecond time.
+_batch_lock = threading.Lock()
 _last = time.time()
+# Bounded SHA-256 LRU cache of encoded image spans: sha256(raw) -> (rows, hash64, grid, blob_bytes)
+_cache_max_bytes = max(0, int(os.environ.get("VISION_CACHE_MB", "512"))) << 20
+_cache = OrderedDict()
+_cache_bytes = 0
+# Unique per encoder process so dsfront flushes cached embeddings if the encoder restarts
+# with different limits (e.g. --max-bytes, --max-rows, --max-images) or weights.
+_instance_id = secrets.token_hex(8)
 
 
 def log(*x):
@@ -282,30 +297,107 @@ def row_limit(req):
     return limit
 
 
+def _cache_get(sha):
+    with _cache_lock:
+        v = _cache.get(sha)
+        if v is not None:
+            _cache.move_to_end(sha)
+        return v
+
+
+def _cache_put(sha, entry):
+    global _cache_bytes
+    if _cache_max_bytes <= 0:
+        return
+    sz = len(entry[3])
+    if sz > _cache_max_bytes:
+        return
+    with _cache_lock:
+        old = _cache.pop(sha, None)
+        if old is not None:
+            _cache_bytes -= len(old[3])
+        while _cache and _cache_bytes + sz > _cache_max_bytes:
+            _, ev = _cache.popitem(last=False)
+            _cache_bytes -= len(ev[3])
+        _cache[sha] = entry
+        _cache_bytes += sz
+
+
+def _encode_uncached(raw, sha, total, limit, k, total_images):
+    """Run measure + ViT encode while holding _lock, returning only CPU data so no GPU tensors
+    survive past the lock block."""
+    global _last
+    cached = _cache_get(sha)
+    if cached is not None:
+        rows, h64, g, blob = cached
+        if total + rows > limit:
+            raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                              % (limit, k, total_images, total + rows))
+        _last = time.time()
+        return rows, h64, g, blob, True
+    patches, types, grid = measure(raw)
+    nrows = types.numel()
+    if total + nrows > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
+        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                          % (limit, k, total_images, total + nrows))
+    span, g = encode(patches, types, grid)
+    assert span.shape[0] == nrows, (span.shape, nrows)
+    torch.cuda.synchronize()
+    blob = span.view(torch.int16).cpu().numpy().tobytes()
+    rows = span.shape[0]
+    # Key KV-prefix reuse by the exact bf16 embedding bytes, not the raw source image, so any
+    # change in encoder weights or preprocessing never aliases an older KV prefix.
+    h64 = int.from_bytes(hashlib.sha256(blob).digest()[:8], "little")
+    _cache_put(sha, (rows, h64, g, blob))
+    _last = time.time()
+    return rows, h64, g, blob, False
+
+
 def handle(req):
+    want_inst = req.get("instance_id")
+    if want_inst is not None and want_inst != _instance_id:
+        raise ValueError("stale encoder instance")
     recs = req.get("images") or []
-    if not recs or len(recs) > a.max_images:
+    cached_images = req.get("cached_images", 0)
+    cached_rows = req.get("cached_rows", 0)
+    if (not isinstance(cached_images, int) or isinstance(cached_images, bool) or cached_images < 0
+            or not isinstance(cached_rows, int) or isinstance(cached_rows, bool) or cached_rows < 0):
+        raise ValueError("invalid cached image counts")
+    total_images = cached_images + len(recs)
+    if total_images < 1 or total_images > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
-    limit, total = row_limit(req), 0
+    limit, total = row_limit(req), cached_rows
+    if total > limit:
+        raise TooManyRows("at most %d image tokens per request; the cached %d of %d images already take %d"
+                          % (limit, cached_images, total_images, total))
     out, blobs = [], []
-    with _lock:
-        for k, r in enumerate(recs, 1):
-            t0 = time.time()
-            raw = fetch(r)
-            patches, types, grid = measure(raw)
-            total += types.numel()
-            if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
-                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, len(recs), total))
-            span, g = encode(patches, types, grid)
-            assert span.shape[0] == types.numel(), (span.shape, types.numel())
-            torch.cuda.synchronize()
-            ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+    hits = 0
+    for k, r in enumerate(recs, cached_images + 1):
+        t0 = time.time()
+        raw = fetch(r)
+        raw_len = len(raw)
+        sha = hashlib.sha256(raw).digest()
+        cached = _cache_get(sha)
+        if cached is not None:
+            rows, h64, g, blob = cached
+            was_hit = True
+        else:
+            with _lock:
+                rows, h64, g, blob, was_hit = _encode_uncached(raw, sha, total, limit, k, total_images)
+        del raw
+        total += rows
+        if total > limit:
+            raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                              % (limit, k, total_images, total))
+        ms = 1e3 * (time.time() - t0)
+        blobs.append(blob)
+        out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": raw_len})
+        if was_hit:
+            hits += 1
+        else:
+            log(f"image {raw_len} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+    if hits:
+        log(f"cache hit {hits}/{len(recs)} images ({_cache_bytes / 1048576:.1f} MiB resident)")
     return out, b"".join(blobs)
 
 
@@ -332,25 +424,53 @@ class H(socketserver.BaseRequestHandler):
                 return
             try:
                 req = json.loads(recv_exact(s, n))
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+            except Exception as e:  # noqa: BLE001
                 log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+                hdr = {"ok": False, "error": str(e)[:500], "max_rows": a.max_rows, "max_images": a.max_images, "instance_id": _instance_id}
+                j = json.dumps(hdr).encode()
+                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", 0))
+                continue
+            needs_batch = isinstance(req, dict) and "videos" not in req and bool(req.get("images"))
+            with (_batch_lock if needs_batch else nullcontext()):
+                try:
+                    if "videos" in req:
+                        try:
+                            hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
+                        except MediaError:
+                            raise
+                        except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                            log("video error:", repr(e))
+                            raise MediaError("the video could not be processed") from e
+                    else:
+                        imgs, data = handle(req)
+                        hdr = {
+                            "ok": True,
+                            "images": imgs,
+                            "max_rows": a.max_rows,
+                            "max_images": a.max_images,
+                            "instance_id": _instance_id,
+                        }
+                except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+                    log("error:", repr(e))
+                    hdr, data = {
+                        "ok": False,
+                        "error": str(e)[:500],
+                        "max_rows": a.max_rows,
+                        "max_images": a.max_images,
+                        "instance_id": _instance_id,
+                    }, b""
+                    if isinstance(e, TooManyRows):
+                        hdr["code"] = "too_many_rows"
+                _last = time.time()
+                j = json.dumps(hdr).encode()
+                s.settimeout(30.0)
+                try:
+                    s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+                except OSError:
+                    return
+                finally:
+                    s.settimeout(None)
+                    del data
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):

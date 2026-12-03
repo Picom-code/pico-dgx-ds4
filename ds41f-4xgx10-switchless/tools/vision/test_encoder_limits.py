@@ -22,7 +22,7 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def load_encoder(max_rows=100):
+def load_encoder(max_rows=100, cache_mb=0):
     """vision_encoder imported against a stand-in checkpoint directory, with --max-rows MAX_ROWS."""
     model = tempfile.mkdtemp(prefix="vision-test-model-")
     os.makedirs(os.path.join(model, "inference"))
@@ -39,6 +39,8 @@ def load_encoder(max_rows=100):
     vision.Aligner = vision.ViT = object
     vision.F = None
     saved = {k: sys.modules.get(k) for k in ("image_processor", "vision", "vision_encoder")}
+    prev_cache_mb = os.environ.get("VISION_CACHE_MB")
+    os.environ["VISION_CACHE_MB"] = str(cache_mb)
     sys.modules.update({"image_processor": ip, "vision": vision})
     sys.modules.pop("vision_encoder", None)
     argv, sys.argv = sys.argv, ["vision_encoder.py", "--model", model, "--max-rows", str(max_rows)]
@@ -48,6 +50,10 @@ def load_encoder(max_rows=100):
     finally:
         sys.argv = argv
         sys.path.remove(HERE)
+        if prev_cache_mb is None:
+            os.environ.pop("VISION_CACHE_MB", None)
+        else:
+            os.environ["VISION_CACHE_MB"] = prev_cache_mb
         for k, v in saved.items():
             if v is None:
                 sys.modules.pop(k, None)
@@ -140,6 +146,72 @@ class RowLimitTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class EmbeddingCacheTests(unittest.TestCase):
+    def test_repeated_images_hit_sha256_cache_and_enforce_row_cap(self):
+        enc = load_encoder(max_rows=100, cache_mb=1)
+        out1, data1 = enc.handle({"images": [image(30), image(40)]})
+        self.assertEqual(len(enc.calls), 2)
+        self.assertEqual([i["rows"] for i in out1], [30, 40])
+
+        # Re-sending the same two images hits the SHA-256 cache with zero ViT calls
+        enc.calls.clear()
+        out2, data2 = enc.handle({"images": [image(30), image(40)]})
+        self.assertEqual(enc.calls, [])
+        self.assertEqual(data2, data1)
+        self.assertEqual([i["hash"] for i in out2], [i["hash"] for i in out1])
+
+        # Row limit is still enforced on cached images
+        with self.assertRaises(enc.TooManyRows):
+            enc.handle({"images": [image(40), image(40), image(30)]})
+        self.assertEqual(enc.calls, [])
+
+    def test_cache_evicts_lru_entries_over_byte_budget(self):
+        enc = load_encoder(max_rows=200, cache_mb=1)
+        # Tighten the byte budget so only one 30-row entry (30 * 8 * 2 = 480 bytes) fits
+        enc._cache_max_bytes = 500
+        enc.handle({"images": [image(30)]})
+        enc.handle({"images": [image(25)]})
+        self.assertEqual(len(enc.calls), 2)
+        enc.calls.clear()
+        # image(25) stays hot; image(30) was evicted and must re-encode
+        enc.handle({"images": [image(25)]})
+        self.assertEqual(enc.calls, [])
+        enc.handle({"images": [image(30)]})
+        self.assertEqual(enc.calls, [b"30"])
+
+    def test_cached_counts_enforced_before_running_vit(self):
+        enc = load_encoder(max_rows=100, cache_mb=1)
+        # 60 cached rows + 60-row miss crosses max_rows=100 BEFORE ViT runs on the miss
+        with self.assertRaises(enc.TooManyRows) as e:
+            enc.handle({"images": [image(60)], "cached_images": 1, "cached_rows": 60, "max_rows": 200})
+        self.assertIn("at most 100 image tokens", str(e.exception))
+        self.assertEqual(enc.calls, [], "ViT must not run when cached_rows + miss exceeds limit")
+
+        # All-hit limit validation (images=[]): passes when within caps, fails when over rows or max_images
+        out, data = enc.handle({"images": [], "cached_images": 2, "cached_rows": 90, "max_rows": 200})
+        self.assertEqual((out, data), ([], b""))
+        with self.assertRaises(enc.TooManyRows):
+            enc.handle({"images": [], "cached_images": 2, "cached_rows": 101, "max_rows": 200})
+        with self.assertRaises(ValueError):
+            enc.handle({"images": [], "cached_images": enc.a.max_images + 1, "cached_rows": 10, "max_rows": 200})
+
+        # Mismatched instance_id rejects before fetching or encoding any misses
+        enc.calls.clear()
+        enc.measured.clear()
+        with self.assertRaisesRegex(ValueError, "stale encoder instance"):
+            enc.handle({"images": [image(30)], "cached_images": 1, "cached_rows": 30, "instance_id": "wrong-id"})
+        self.assertEqual((enc.measured, enc.calls), ([], []))
+
+    def test_span_hash_reflects_embedding_bytes_not_only_raw_image(self):
+        enc1 = load_encoder(max_rows=100, cache_mb=0)
+        enc2 = load_encoder(max_rows=100, cache_mb=0)
+        enc2.encode = lambda patches, types, grid: (torch.ones((types.numel(), 8), dtype=torch.bfloat16), grid)
+        out1, _ = enc1.handle({"images": [image(30)]})
+        out2, _ = enc2.handle({"images": [image(30)]})
+        self.assertEqual(out1[0]["rows"], out2[0]["rows"])
+        self.assertNotEqual(out1[0]["hash"], out2[0]["hash"])
 
 
 if __name__ == "__main__":

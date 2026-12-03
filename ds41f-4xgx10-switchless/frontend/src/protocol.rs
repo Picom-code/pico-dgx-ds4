@@ -33,6 +33,9 @@ pub const FLAG_PREDICTION: u32 = 16;
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
 
+/// Bit flags carried in FrameHeader::reserved on T_HELLO_ENGINE (0 on older engines).
+pub const HELLO_IMAGE_REUSE: u16 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoneReason {
     Stop = 0,
@@ -107,6 +110,8 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// Capability bits from FrameHeader::reserved on T_HELLO_ENGINE (0 on older engines).
+    pub features: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,10 +154,13 @@ struct W(Vec<u8>);
 
 impl W {
     fn new(ty: u16) -> W {
+        Self::new_with_reserved(ty, 0)
+    }
+    fn new_with_reserved(ty: u16, reserved: u16) -> W {
         let mut v = Vec::with_capacity(64);
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(&ty.to_le_bytes());
-        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&reserved.to_le_bytes());
         W(v)
     }
     fn u32(&mut self, x: u32) -> &mut Self {
@@ -218,7 +226,7 @@ impl Frame {
                 w.finish()
             }
             Frame::HelloEngine(h) => {
-                let mut w = W::new(T_HELLO_ENGINE);
+                let mut w = W::new_with_reserved(T_HELLO_ENGINE, h.features);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
@@ -329,7 +337,7 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, features: 0 })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -397,8 +405,8 @@ impl<'a> R<'a> {
     }
 }
 
-/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
-pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+/// Read one frame: (type, reserved, payload). Ok(None) on a clean end of stream between frames.
+pub async fn read_frame_with_reserved<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
     match rd.read_exact(&mut h).await {
         Ok(_) => {}
@@ -407,12 +415,18 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     }
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
+    let reserved = u16::from_le_bytes(h[6..8].try_into().unwrap());
     if size > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
-    Ok(Some((ty, p)))
+    Ok(Some((ty, reserved, p)))
+}
+
+/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
+pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+    Ok(read_frame_with_reserved(rd).await?.map(|(ty, _, p)| (ty, p)))
 }
 
 #[cfg(test)]
@@ -549,5 +563,27 @@ mod tests {
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));
+
+        // T_HELLO_ENGINE carries capability bits (HELLO_IMAGE_REUSE) in FrameHeader::reserved
+        let he = HelloEngine {
+            version: VERSION,
+            max_context: 1024,
+            vocab_size: 100,
+            eos_id: 1,
+            max_sessions: 4,
+            name: "test".into(),
+            features: HELLO_IMAGE_REUSE,
+        };
+        let hb = Frame::HelloEngine(he.clone()).encode();
+        assert_eq!(u16::from_le_bytes(hb[6..8].try_into().unwrap()), HELLO_IMAGE_REUSE);
+        let mut cur = std::io::Cursor::new(hb);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (ty, reserved, payload) = rt.block_on(read_frame_with_reserved(&mut cur)).unwrap().unwrap();
+        assert_eq!((ty, reserved), (T_HELLO_ENGINE, HELLO_IMAGE_REUSE));
+        let mut decoded = Frame::decode(ty, &payload, |_| 0).unwrap();
+        if let Frame::HelloEngine(ref mut h) = decoded {
+            h.features = reserved;
+        }
+        assert_eq!(decoded, Frame::HelloEngine(he));
     }
 }

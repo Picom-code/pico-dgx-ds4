@@ -153,8 +153,8 @@ struct Event {
 // A frame: header, fixed struct, then arrays.
 struct Frame {
   std::vector<char> buf;
-  explicit Frame(uint16_t type) : buf(sizeof(fe::FrameHeader)) {
-    const fe::FrameHeader h{0, type, 0};
+  explicit Frame(uint16_t type, uint16_t reserved = 0) : buf(sizeof(fe::FrameHeader)) {
+    const fe::FrameHeader h{0, type, reserved};
     std::memcpy(buf.data(), &h, sizeof h);
   }
   template <class T>
@@ -374,6 +374,7 @@ struct Session {
   int h = 0;                   // the store's handle, the same on every rank
   int slot = -1;               // the slot whose working state is this session's (-1: none, the store's only)
   std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size)
+  std::vector<fe::ImageSpan> img_spans;  // vision: image spans in hist (start, rows, hash) for exact prefix matching
   uint64_t used = 0;           // LRU clock
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
   int lo = 0, clo = 0, w = 0;  // the live state's exact ranges (the comment at the top)
@@ -663,6 +664,19 @@ class Server {
   void keep() {
     if (!o_.keep_bytes || o_.keep_index.empty()) return;
     const double t0 = now_s(), wall = unix_now();
+    // Image sessions are omitted from on-disk restart files: free them before saving live text
+    // slots so saving a soon-discarded image session never evicts a reusable text session.
+    std::vector<StateOp> drop_img;
+    for (auto it = sess_.begin(); it != sess_.end();) {
+      if (!it->second.img_spans.empty()) {
+        if (it->second.slot >= 0) slot_[it->second.slot] = 0;
+        drop_img.push_back({kStFree, it->second.h, 0, 0});
+        it = sess_.erase(it);
+        continue;
+      }
+      ++it;
+    }
+    if (!drop_img.empty()) state(drop_img);
     for (int s = 0; s < (int)slot_.size(); ++s) persist_slot(s, true);
     std::vector<StateOp> v;
     std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
@@ -703,7 +717,7 @@ class Server {
     using keepfile::put;
     int n = 0;
     for (const auto& [id, s] : sess_) {
-      if (!m_.state_info(s.h).on_disk) continue;
+      if (!m_.state_info(s.h).on_disk || !s.img_spans.empty()) continue;
       ++n;
       put<uint64_t>(f, id), put<int32_t>(f, s.h), put<int32_t>(f, s.pe_snap);
       put<int32_t>(f, s.end_lo), put<int32_t>(f, s.end_clo), put<int32_t>(f, s.end_w), put<int32_t>(f, s.end_dec_lo);
@@ -1027,7 +1041,32 @@ class Server {
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
-    const int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    if (src && (!src->img_spans.empty() || !f.rq.spans.empty())) {
+      // Vision: never reuse across mismatched image spans (identical token id 129264 can represent different images)
+      size_t ia = 0, ib = 0;
+      while (true) {
+        const bool a_in = ia < src->img_spans.size() && (int)src->img_spans[ia].start < p;
+        const bool b_in = ib < f.rq.spans.size() && (int)f.rq.spans[ib].start < p;
+        if (!a_in && !b_in) break;
+        if (a_in != b_in) {
+          p = std::min(p, (int)(a_in ? src->img_spans[ia].start : f.rq.spans[ib].start));
+          break;
+        }
+        const fe::ImageSpan& a = src->img_spans[ia];
+        const fe::ImageSpan& b = f.rq.spans[ib];
+        if (a.start != b.start || a.rows != b.rows || a.hash != b.hash) {
+          p = std::min(p, (int)std::min(a.start, b.start));
+          break;
+        }
+        if ((int)(a.start + a.rows) > p) {
+          p = std::min(p, (int)a.start);
+          break;
+        }
+        ++ia;
+        ++ib;
+      }
+    }
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
     const int lvl = reuse_exact();
@@ -1090,6 +1129,10 @@ class Server {
     S->used = ++clock_;
     S->t_used = unix_now();
     S->hist.assign(prompt.begin(), prompt.begin() + q);
+    if (src && src != S) S->img_spans = src->img_spans;
+    S->img_spans.erase(std::remove_if(S->img_spans.begin(), S->img_spans.end(),
+                                      [q](const fe::ImageSpan& sp) { return (int)(sp.start + sp.rows) > q; }),
+                       S->img_spans.end());
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
@@ -1103,6 +1146,7 @@ class Server {
     if (ced) S->dec_lo = kNever;                  // until the replay has run
 
     // ---- the prompt's tokens (Engram hashes 3 positions back), with the state operations, in the slot
+    bool sent_images = false;
     {
       Cmd c{};
       c.op = kCmdTokens;
@@ -1153,7 +1197,7 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      if (!f.rq.spans.empty()) images(f.rq);
+      sent_images = !f.rq.spans.empty() && images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
@@ -1213,7 +1257,16 @@ class Server {
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
     }
-    if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
+    if (!f.rq.spans.empty()) {
+      S->img_spans.clear();
+      for (const fe::ImageSpan& sp : f.rq.spans) {
+        if ((int)sp.start >= pos) break;
+        fe::ImageSpan kept = sp;
+        if ((int)(kept.start + kept.rows) > pos) kept.rows = (uint32_t)(pos - (int)kept.start);
+        S->img_spans.push_back(kept);
+      }
+    }
+    if (sent_images) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
       c.n = 0;
@@ -1260,22 +1313,34 @@ class Server {
     return true;
   }
 
-  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
-  void images(const Request& rq) {
+  // Vision: rq's uncached spans (ending after q) and their rows to every rank (kCmdImages).
+  bool images(const Request& rq, int q) {
+    size_t first = 0, skip_rows = 0;
+    while (first < rq.spans.size() && (int)(rq.spans[first].start + rq.spans[first].rows) <= q) {
+      skip_rows += rq.spans[first].rows;
+      ++first;
+    }
+    if (first == rq.spans.size()) return false;
     const double t0 = now_s();
+    const size_t n_send = rq.spans.size() - first;
     Cmd c{};
     c.op = kCmdImages;
-    c.n = (int)rq.spans.size();
+    c.n = (int)n_send;
     issue(c);
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
+    std::vector<int32_t> lh(2 * n_send);
+    for (size_t i = 0; i < n_send; ++i) {
+      const fe::ImageSpan& sp = rq.spans[first + i];
+      lh[i] = (int32_t)sp.start;
+      lh[n_send + i] = (int32_t)(sp.start + sp.rows);
+    }
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    std::vector<uint16_t> rows(rq.img);
+    const size_t row_off = skip_rows * fe::kImageDim;
+    std::vector<uint16_t> rows(rq.img.begin() + (std::ptrdiff_t)row_off, rq.img.end());
     bcast_payload(ring_, rows.data(), rows.size() * 2, 0);
     m_.set_images(c.n, lh.data(), lh.data() + c.n, rows.data());
-    std::printf("serve: req %llu images: %d spans, %zu rows, sent to every rank in %.1f ms\n",
-                (unsigned long long)rq.h.req_id, c.n, rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    std::printf("serve: req %llu images: %d/%zu spans, %zu rows, sent to every rank in %.1f ms\n",
+                (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    return true;
   }
 
   bool ended(Flight& f, uint32_t why) {
@@ -1708,7 +1773,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
+  Io io(o.socket, Frame(fe::kHelloEngine, fe::kHelloImageReuse).add(&hi).add(o.name.data(), o.name.size()).take());
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
