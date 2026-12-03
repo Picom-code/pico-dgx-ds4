@@ -46,6 +46,7 @@ struct Session {
     t_used: u64,
 }
 
+#[derive(Debug)]
 pub struct Plan {
     pub session_id: u64,
     /// The session a new session may fork from (0 = none).
@@ -277,17 +278,20 @@ impl SessionTable {
     /// Choose the session and the token ids for a text-only prompt. The chosen session is busy until
     /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
-        let (plan, released, _) = self.plan_with_images(text, &[], tok, threads).expect("text-only plan has no images");
+        let (plan, released, _) = self.plan_with_images(text, &[], None, tok, threads).expect("text-only plan has no images");
         (plan, released)
     }
 
     /// Choose the session, expanded token ids, and image span metadata for a prompt that may carry
     /// images (`new_images` = `[(rows, hash)]` in placeholder order). Matches existing sessions on
     /// both text AND image content hashes so identical placeholder tokens never alias different images.
+    /// When `max_ctx` is `Some(ctx)` and the expanded prompt reaches `ctx`, returns `Err` without
+    /// mutating or evicting any existing session.
     pub fn plan_with_images(
         &mut self,
         text: &str,
         new_images: &[(u32, u64)],
+        max_ctx: Option<usize>,
         tok: &Tokenizer,
         threads: usize,
     ) -> Result<(Plan, Vec<u64>, Vec<ImageSpanMeta>), String> {
@@ -303,7 +307,6 @@ impl SessionTable {
             }
         }
 
-        self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
             let mut n = common_prefix(text.as_bytes(), s.text.as_bytes());
@@ -339,13 +342,9 @@ impl SessionTable {
             }
         }
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
-        let (mut plan, cut, mut final_spans, prefix_imgs) = match best {
-            None => (
-                Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 },
-                0usize,
-                Vec::with_capacity(req_imgs.len()),
-                0usize,
-            ),
+        // Pick cut point and build expanded ids BEFORE mutating or evicting any session.
+        let (in_place_sid, base_sid, reused, mut ids, cut, mut final_spans, prefix_imgs) = match best {
+            None => (None, 0u64, 0usize, Vec::new(), 0usize, Vec::with_capacity(req_imgs.len()), 0usize),
             Some((sid, mut shared)) => {
                 while !text.is_char_boundary(shared) {
                     shared -= 1;
@@ -378,12 +377,11 @@ impl SessionTable {
                     }
                 }
                 let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
-                let plan = if in_place {
-                    Plan { session_id: sid, base_session_id: 0, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
+                if in_place {
+                    (Some(sid), 0u64, cut.1, ids, cut.0, spans, p_imgs)
                 } else {
-                    Plan { session_id: self.new_id(), base_session_id: sid, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
-                };
-                (plan, cut.0, spans, p_imgs)
+                    (None, sid, cut.1, ids, cut.0, spans, p_imgs)
+                }
             }
         };
 
@@ -391,7 +389,7 @@ impl SessionTable {
         if prefix_imgs < req_imgs.len() {
             let tail_rows: Vec<u32> = req_imgs[prefix_imgs..].iter().map(|x| x.2).collect();
             let (tail_exp, tail_starts) = crate::vision::expand(&tail_raw, &tail_rows)?;
-            let base_tok = plan.ids.len();
+            let base_tok = ids.len();
             for (&(b0, b1, rows, hash), local_start) in req_imgs[prefix_imgs..].iter().zip(tail_starts.into_iter()) {
                 final_spans.push(ImageSpanMeta {
                     byte_start: b0,
@@ -401,11 +399,20 @@ impl SessionTable {
                     hash,
                 });
             }
-            plan.ids.extend(tail_exp);
+            ids.extend(tail_exp);
         } else {
-            plan.ids.extend(tail_raw);
+            ids.extend(tail_raw);
         }
 
+        if let Some(ctx) = max_ctx {
+            if ids.len() >= ctx {
+                return Err(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len()));
+            }
+        }
+
+        self.clock += 1;
+        let session_id = in_place_sid.unwrap_or_else(|| self.new_id());
+        let mut plan = Plan { session_id, base_session_id: base_sid, reused, ids, matched: 0, shared: 0, common: 0 };
         if let Some((sid, n)) = top {
             plan.matched = sid;
             plan.shared = n;
@@ -668,7 +675,7 @@ mod tests {
         // Turn 2: adds Image A (5 rows, hash 0xAA) -> continues Turn 1 in place!
         let ph = crate::encoding::IMAGE_PLACEHOLDER;
         let p2 = format!("{p1}Sure.<｜end▁of▁sentence｜><｜User｜>here is screenshot 1: {ph}<｜Assistant｜></think>");
-        let (plan2, _, spans2) = t.plan_with_images(&p2, &[(5, 0xAA)], &tok, 1).unwrap();
+        let (plan2, _, spans2) = t.plan_with_images(&p2, &[(5, 0xAA)], None, &tok, 1).unwrap();
         assert_eq!(plan2.session_id, plan1.session_id, "text->image continues in place");
         assert_eq!(plan2.base_session_id, 0);
         assert_eq!(plan2.reused, t1_total, "reuses entire text prefix before image");
@@ -682,7 +689,7 @@ mod tests {
 
         // Turn 3: same Image A + follow-up text (no new image) -> reuses EVERYTHING including Image A!
         let p3 = format!("{p2}I see the button.<｜end▁of▁sentence｜><｜User｜>now click submit<｜Assistant｜></think>");
-        let (plan3, _, spans3) = t.plan_with_images(&p3, &[(5, 0xAA)], &tok, 1).unwrap();
+        let (plan3, _, spans3) = t.plan_with_images(&p3, &[(5, 0xAA)], None, &tok, 1).unwrap();
         assert_eq!(plan3.session_id, plan1.session_id, "image->same-image continues in place");
         assert_eq!(plan3.reused, t2_total, "reuses entire prompt + Image A + reply");
         assert_eq!(spans3, spans2);
@@ -692,7 +699,7 @@ mod tests {
 
         // Turn 4: same Image A + NEW Image B (4 rows, hash 0xBB) -> reuses Turn 3 and expands ONLY Image B!
         let p4 = format!("{p3}Clicked.<｜end▁of▁sentence｜><｜User｜>screenshot 2: {ph}<｜Assistant｜></think>");
-        let (plan4, _, spans4) = t.plan_with_images(&p4, &[(5, 0xAA), (4, 0xBB)], &tok, 1).unwrap();
+        let (plan4, _, spans4) = t.plan_with_images(&p4, &[(5, 0xAA), (4, 0xBB)], None, &tok, 1).unwrap();
         assert_eq!(plan4.session_id, plan1.session_id);
         assert_eq!(plan4.reused, t3_total);
         assert_eq!(spans4.len(), 2);
@@ -702,8 +709,13 @@ mod tests {
         assert!(spans4[1].token_start >= t3_total);
         t.finish_with_images(plan4.session_id, &p4, &plan4.ids, &spans4, &tok.encode("Looks good.<｜end▁of▁sentence｜>"), &tok);
 
+        // Over-context follow-up must fail WITHOUT mutating or evicting the existing session!
+        let err = t.plan_with_images(&p4, &[(5, 0xAA), (4, 0xBB)], Some(plan4.ids.len()), &tok, 1).unwrap_err();
+        assert!(err.contains("context window"), "{err}");
+        assert!(!t.sessions[&plan1.session_id].busy, "over-context error must leave existing session intact");
+
         // Turn 5: COLLISION GUARD - different Image C (SAME 5 rows, DIFFERENT hash 0xCC) at Image A's exact position!
-        let (plan5, _, spans5) = t.plan_with_images(&p2, &[(5, 0xCC)], &tok, 1).unwrap();
+        let (plan5, _, spans5) = t.plan_with_images(&p2, &[(5, 0xCC)], None, &tok, 1).unwrap();
         assert_ne!(plan5.session_id, plan1.session_id, "different image must fork, not overwrite");
         assert_eq!(plan5.base_session_id, plan1.session_id);
         assert!(plan5.reused <= spans2[0].token_start, "must NEVER reuse across different image hash (reused={}, imgA={})", plan5.reused, spans2[0].token_start);

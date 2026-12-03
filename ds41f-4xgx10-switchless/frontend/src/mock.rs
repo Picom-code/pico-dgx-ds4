@@ -7,7 +7,7 @@
 //! quoting it, anything else → a reply quoting the user.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, VERSION};
+use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, HELLO_IMAGE_REUSE, VERSION};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -30,7 +30,12 @@ pub struct MockConfig {
     pub max_context: u32,
 }
 
-type Sessions = Arc<Mutex<HashMap<u64, Vec<u32>>>>;
+struct MockSession {
+    hist: Vec<u32>,
+    spans: Vec<(u32, u32, u64)>,
+}
+
+type Sessions = Arc<Mutex<HashMap<u64, MockSession>>>;
 
 pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&cfg.socket);
@@ -65,6 +70,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         eos_id: 1,
         max_sessions: 64,
         name: "mock".into(),
+        features: HELLO_IMAGE_REUSE,
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -148,15 +154,47 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     // vision: a request with images is taken when its image part is what rank 0 takes (the frame was
     // checked when it was decoded; here, that the spans sit on the prompt's image placeholders). The
     // rows themselves are not used: the mock's answer does not depend on them.
-    if let Err(e) = s.image_spans() {
-        done.error = format!("bad request: {e}");
-        let _ = tx.send(Frame::Done(done).encode());
-        return;
-    }
+    let req_spans = match s.image_spans() {
+        Ok(sp) => sp,
+        Err(e) => {
+            done.error = format!("bad request: {e}");
+            let _ = tx.send(Frame::Done(done).encode());
+            return;
+        }
+    };
     let cached = {
         let ss = sessions.lock().unwrap();
-        let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
-        hist.map_or(0, |h| lcp(h, &s.prompt)).min(s.prompt.len() - 1)
+        let src = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
+        src.map_or(0, |ms| {
+            let mut p = lcp(&ms.hist, &s.prompt).min(s.prompt.len() - 1);
+            if !ms.spans.is_empty() || !req_spans.is_empty() {
+                let (mut ia, mut ib) = (0usize, 0usize);
+                loop {
+                    let a_in = ia < ms.spans.len() && (ms.spans[ia].0 as usize) < p;
+                    let b_in = ib < req_spans.len() && (req_spans[ib].0 as usize) < p;
+                    if !a_in && !b_in {
+                        break;
+                    }
+                    if a_in != b_in {
+                        p = p.min(if a_in { ms.spans[ia].0 } else { req_spans[ib].0 } as usize);
+                        break;
+                    }
+                    let a = ms.spans[ia];
+                    let b = req_spans[ib];
+                    if a != b {
+                        p = p.min(a.0.min(b.0) as usize);
+                        break;
+                    }
+                    if (a.0 as usize + a.1 as usize) > p {
+                        p = p.min(a.0 as usize);
+                        break;
+                    }
+                    ia += 1;
+                    ib += 1;
+                }
+            }
+            p
+        })
     };
     done.cached_tokens = cached as u32;
     let todo = s.prompt.len() - cached;
@@ -206,7 +244,7 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
         // the last sampled id has no KV yet
         let mut hist = s.prompt.clone();
         hist.extend_from_slice(&generated[..generated.len().saturating_sub(1)]);
-        sessions.lock().unwrap().insert(s.session_id, hist);
+        sessions.lock().unwrap().insert(s.session_id, MockSession { hist, spans: req_spans });
     } else {
         sessions.lock().unwrap().remove(&s.session_id);
     }

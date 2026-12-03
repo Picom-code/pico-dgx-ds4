@@ -931,13 +931,80 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if let Some(held) = &p.rows_held {
         held.shrink_to(n_rows as usize);
     }
+    let ctx = info.max_context as usize;
+    let mut stop_ids = p.stop_ids.clone();
+    if !p.ignore_eos {
+        stop_ids.push(info.eos_id);
+    }
+
+    // Require engine support (HELLO_IMAGE_REUSE) before sending KEEP | IMAGES so a frontend-only
+    // upgrade against an older engine safely falls back to one-shot (not kept) image sessions.
+    if info.features & crate::protocol::HELLO_IMAGE_REUSE == 0 {
+        let ids = {
+            let (app2, text) = (app.clone(), p.prompt.clone());
+            tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        };
+        let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
+        if ids.len() >= ctx {
+            return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
+        }
+        let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
+        let session_id = (1u64 << 63) | u64::from_str_radix(&app.random_hex(15), 16).unwrap_or(1);
+        let submit = Submit {
+            req_id: 0,
+            session_id,
+            base_session_id: 0,
+            seed: p.seed.unwrap_or(0),
+            temperature: p.temperature,
+            top_p: p.top_p,
+            top_k: p.top_k,
+            max_new_tokens: max_new,
+            flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: stop_ids.clone(),
+            prompt: ids.clone(),
+            images: Some(crate::vision::payload(&starts, enc)),
+            prediction: Vec::new(),
+        };
+        let (req_id, rx) = app.engine.submit(submit).map_err(unavailable)?;
+        eprintln!(
+            "req {req_id} images: {n_images} ({n_rows} rows, {cache_hits} cached), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept: engine lacks image reuse)",
+            ids.len()
+        );
+        return Ok(Gen {
+            app: app.clone(),
+            _pass: pass,
+            req_id,
+            session_id,
+            prompt_text: p.prompt.clone(),
+            prompt_ids: ids,
+            prompt_images: Vec::new(),
+            rx,
+            stop_ids,
+            stopper: StopMatcher::new(p.stops.clone()),
+            parser: StreamParser::with_tools(p.mode, p.tools),
+            dec: StreamDecoder::default(),
+            ids: Vec::new(),
+            kept: 0,
+            gen_bytes: Vec::new(),
+            gen_ends: Vec::new(),
+            stopped: None,
+            done: false,
+            t0: Instant::now(),
+            first_token: None,
+        });
+    }
+
     let img_specs: Vec<(u32, u64)> = enc.rows.iter().copied().zip(enc.hashes.iter().copied()).collect();
     let (plan, released, img_spans) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         tokio::task::spawn_blocking(move || {
             let mut t = app2.sessions.lock().unwrap();
-            t.plan_with_images(&text, &img_specs, &app2.tok, app2.cfg.tokenize_threads)
+            t.plan_with_images(&text, &img_specs, Some(ctx), &app2.tok, app2.cfg.tokenize_threads)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
@@ -946,16 +1013,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     for s in released {
         app.engine.release(s);
     }
-    let ctx = info.max_context as usize;
-    if plan.ids.len() >= ctx {
-        app.sessions.lock().unwrap().abandon(plan.session_id);
-        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", plan.ids.len())));
-    }
     let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
-    let mut stop_ids = p.stop_ids.clone();
-    if !p.ignore_eos {
-        stop_ids.push(info.eos_id);
-    }
     let starts: Vec<u32> = img_spans.iter().map(|s| s.token_start as u32).collect();
     let submit = Submit {
         req_id: 0,

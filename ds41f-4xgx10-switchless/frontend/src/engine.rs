@@ -1,7 +1,7 @@
 //! Client side of the rank-0 socket: one connection, many requests multiplexed by req_id.
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
-use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, VERSION};
+use crate::protocol::{read_frame, read_frame_with_reserved, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, VERSION};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,9 +140,12 @@ async fn run(inner: Arc<Inner>) {
 async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String> {
     let (mut rd, mut wr) = stream.into_split();
     wr.write_all(&Frame::Hello { version: VERSION }.encode()).await.map_err(|e| e.to_string())?;
-    let (ty, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
+    let (ty, reserved, p) = read_frame_with_reserved(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
     let hello = match Frame::decode(ty, &p, |_| 0)? {
-        Frame::HelloEngine(h) => h,
+        Frame::HelloEngine(mut h) => {
+            h.features = reserved;
+            h
+        }
         f => return Err(format!("expected HELLO, got {f:?}")),
     };
     if hello.version != VERSION {

@@ -28,6 +28,9 @@ struct FrameHeader {
   uint16_t reserved;
 };
 
+// Bit flags carried in FrameHeader::reserved on kHelloEngine (0 on older engines).
+constexpr uint16_t kHelloImageReuse = 1;  // engine guards prefix reuse by ImageSpan hash and skips cached RDMA spans
+
 struct HelloFe {
   uint32_t version;
   uint32_t reserved;

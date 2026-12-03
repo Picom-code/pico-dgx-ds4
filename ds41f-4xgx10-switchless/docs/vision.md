@@ -31,7 +31,9 @@ decode: untouched (no flag, no branch, same graphs)
   different images with identical token counts never alias each other's KV cache. (Image sessions are omitted from
   on-disk `front.table` / `keep_index` saves to keep restart files backward-compatible.)
 - **Protocol**: `SubmitFlags::kFlagImages = 8`; after `prompt[]`: `u32 n`, `ImageSpan {u32 start, u32 rows,
-  u64 hash}[n]`, then the rows. A text SUBMIT is byte-identical to before.
+  u64 hash}[n]`, then the rows. `T_HELLO_ENGINE` advertises image-aware prefix reuse via `HELLO_IMAGE_REUSE` (`1`)
+  in `FrameHeader::reserved`; against older engines (`reserved == 0`), `dsfront` falls back to uncached one-shot
+  image sessions. A text SUBMIT is byte-identical to before.
 - **Engine**: rank 0 checks that every span covers image ids only, tracks per-session `img_spans` to guard prefix
   reuse against image-hash mismatches, skips broadcasting spans already covered by the reused prefix `q` (`start +
   rows <= q`, zero RDMA traffic on warm turns), broadcasts only uncached spans and rows (`kCmdImages`, ~25-45 ms for

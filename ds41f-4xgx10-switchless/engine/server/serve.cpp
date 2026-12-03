@@ -153,8 +153,8 @@ struct Event {
 // A frame: header, fixed struct, then arrays.
 struct Frame {
   std::vector<char> buf;
-  explicit Frame(uint16_t type) : buf(sizeof(fe::FrameHeader)) {
-    const fe::FrameHeader h{0, type, 0};
+  explicit Frame(uint16_t type, uint16_t reserved = 0) : buf(sizeof(fe::FrameHeader)) {
+    const fe::FrameHeader h{0, type, reserved};
     std::memcpy(buf.data(), &h, sizeof h);
   }
   template <class T>
@@ -1760,7 +1760,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
+  Io io(o.socket, Frame(fe::kHelloEngine, fe::kHelloImageReuse).add(&hi).add(o.name.data(), o.name.size()).take());
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
