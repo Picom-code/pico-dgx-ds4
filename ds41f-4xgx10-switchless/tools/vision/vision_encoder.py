@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
 import socket
 import socketserver
 import struct
@@ -93,6 +94,9 @@ _last = time.time()
 _cache_max_bytes = max(0, int(os.environ.get("VISION_CACHE_MB", "512"))) << 20
 _cache = OrderedDict()
 _cache_bytes = 0
+# Unique per encoder process so dsfront flushes cached embeddings if the encoder restarts
+# with different limits (e.g. --max-bytes, --max-rows, --max-images) or weights.
+_instance_id = secrets.token_hex(8)
 
 
 def log(*x):
@@ -419,10 +423,22 @@ class H(socketserver.BaseRequestHandler):
                         raise MediaError("the video could not be processed") from e
                 else:
                     imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs, "max_rows": a.max_rows, "max_images": a.max_images}
+                    hdr = {
+                        "ok": True,
+                        "images": imgs,
+                        "max_rows": a.max_rows,
+                        "max_images": a.max_images,
+                        "instance_id": _instance_id,
+                    }
             except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
                 log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500], "max_rows": a.max_rows, "max_images": a.max_images}, b""
+                hdr, data = {
+                    "ok": False,
+                    "error": str(e)[:500],
+                    "max_rows": a.max_rows,
+                    "max_images": a.max_images,
+                    "instance_id": _instance_id,
+                }, b""
                 if isinstance(e, TooManyRows):
                     hdr["code"] = "too_many_rows"
             _last = time.time()

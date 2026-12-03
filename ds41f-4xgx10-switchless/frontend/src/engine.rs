@@ -82,8 +82,13 @@ impl EngineClient {
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
         if (s.flags & FLAG_IMAGES) != 0 && (c.features & HELLO_IMAGE_REUSE) == 0 {
+            if (s.flags & FLAG_KEEP) != 0 {
+                // Downgrading a kept request after reconnect to an older engine: use a fresh
+                // nonzero session ID disjoint from SessionTable's 1.. sequence (older engines
+                // reject session_id == 0). Existing one-shot requests already hold a valid ID.
+                s.session_id = (1u64 << 63) | s.req_id;
+            }
             s.flags &= !FLAG_KEEP;
-            s.session_id = 0;
             s.base_session_id = 0;
             s.prefix_hint = 0;
         }
@@ -225,4 +230,83 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
     };
     writer.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::T_SUBMIT;
+
+    fn sample_image_submit(session_id: u64, base_session_id: u64, flags: u32) -> Submit {
+        let img = vec![0u8; 4 + 16 + 3 * crate::vision::IMAGE_DIM * 2];
+        let mut part = img;
+        part[..4].copy_from_slice(&1u32.to_le_bytes());
+        part[4..8].copy_from_slice(&0u32.to_le_bytes());
+        part[8..12].copy_from_slice(&3u32.to_le_bytes());
+        Submit {
+            req_id: 0,
+            session_id,
+            base_session_id,
+            seed: 0,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 4,
+            flags,
+            n_top_logprobs: 0,
+            prefix_hint: 5,
+            stop_ids: vec![1],
+            prompt: vec![crate::vision::IMAGE_TOKEN_ID; 3],
+            images: Some(part),
+            prediction: Vec::new(),
+        }
+    }
+
+    fn connected_client(features: u16) -> (EngineClient, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (wtx, wrx) = mpsc::unbounded_channel();
+        let (info, _) = watch::channel(None);
+        let inner = Arc::new(Inner {
+            path: PathBuf::from("/tmp/unused"),
+            conn: Mutex::new(Conn { tx: Some(wtx), pending: HashMap::new(), features }),
+            next_req: AtomicU64::new(1),
+            info,
+        });
+        (EngineClient { inner }, wrx)
+    }
+
+    #[test]
+    fn legacy_engine_preserves_oneshot_id_and_downgrades_kept_images_to_fresh_nonzero_id() {
+        let (client, mut wrx) = connected_client(0);
+
+        // One-shot image request (no FLAG_KEEP): preserves its valid nonzero session_id
+        let (_, _, kept1) = client.submit_checked(sample_image_submit(42, 0, FLAG_IMAGES)).unwrap();
+        assert!(!kept1);
+        let frame1 = wrx.try_recv().unwrap();
+        let Frame::Submit(s1) = Frame::decode(T_SUBMIT, &frame1[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!(s1.session_id, 42);
+        assert_eq!(s1.flags & FLAG_KEEP, 0);
+        assert_eq!(s1.base_session_id, 0);
+        assert_eq!(s1.prefix_hint, 0);
+
+        // Kept image request downgraded on legacy engine: gets fresh nonzero ID, FLAG_KEEP cleared
+        let (_, _, kept2) = client.submit_checked(sample_image_submit(7, 3, FLAG_IMAGES | FLAG_KEEP)).unwrap();
+        assert!(!kept2);
+        let frame2 = wrx.try_recv().unwrap();
+        let Frame::Submit(s2) = Frame::decode(T_SUBMIT, &frame2[8..], |_| 0).unwrap() else { panic!() };
+        assert_ne!(s2.session_id, 0);
+        assert_ne!(s2.session_id, 7);
+        assert_eq!(s2.flags & FLAG_KEEP, 0);
+        assert_eq!(s2.base_session_id, 0);
+        assert_eq!(s2.prefix_hint, 0);
+
+        // Engine advertising HELLO_IMAGE_REUSE preserves FLAG_KEEP and session IDs
+        let (modern, mut wrx_m) = connected_client(HELLO_IMAGE_REUSE);
+        let (_, _, kept3) = modern.submit_checked(sample_image_submit(7, 3, FLAG_IMAGES | FLAG_KEEP)).unwrap();
+        assert!(kept3);
+        let frame3 = wrx_m.try_recv().unwrap();
+        let Frame::Submit(s3) = Frame::decode(T_SUBMIT, &frame3[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!(s3.session_id, 7);
+        assert_eq!(s3.base_session_id, 3);
+        assert_ne!(s3.flags & FLAG_KEEP, 0);
+    }
 }

@@ -192,6 +192,13 @@ fn spans(h: &Value, n_records: usize, max_rows: usize, cached_rows: usize) -> Re
     Ok((rows, hashes))
 }
 
+#[derive(Debug, Clone)]
+struct EncoderMeta {
+    max_rows: usize,
+    max_images: usize,
+    instance_id: String,
+}
+
 /// The images' rows from the encoder. `max_rows` caps the rows of all the images together: over it the
 /// request is refused (an error that `is_request_error`) before any row is read from the encoder.
 pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: usize) -> Result<Encoded, String> {
@@ -206,7 +213,7 @@ async fn encode_with_limits<T: serde::Serialize>(
     max_rows: usize,
     cached_images: usize,
     cached_rows: usize,
-) -> Result<(Encoded, Option<(usize, usize)>), (String, Option<(usize, usize)>)> {
+) -> Result<(Encoded, Option<EncoderMeta>), (String, Option<EncoderMeta>)> {
     if cached_images + records.len() > MAX_IMAGES {
         return Err((format!("at most {MAX_IMAGES} images per request"), None));
     }
@@ -235,9 +242,13 @@ async fn encode_with_limits<T: serde::Serialize>(
         let h: Value = serde_json::from_slice(&h).map_err(|e| (format!("image encoder: {e}"), None))?;
         let enc_max_rows = h.get("max_rows").and_then(Value::as_u64).filter(|&v| v > 0).map(|v| v as usize);
         let enc_max_images = h.get("max_images").and_then(Value::as_u64).filter(|&v| v > 0).map(|v| v as usize);
-        let limits = enc_max_rows.zip(enc_max_images);
+        let instance_id = h.get("instance_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let meta = match (enc_max_rows, enc_max_images, instance_id) {
+            (Some(max_rows), Some(max_images), Some(instance_id)) => Some(EncoderMeta { max_rows, max_images, instance_id }),
+            _ => None,
+        };
         // the spans, and the cap on their rows, before the rows: a refused request reads and allocates none
-        let (rows, hashes) = spans(&h, records.len(), max_rows, cached_rows).map_err(|e| (e, limits))?;
+        let (rows, hashes) = spans(&h, records.len(), max_rows, cached_rows).map_err(|e| (e, meta.clone()))?;
         let total: usize = rows.iter().map(|&r| r as usize).sum();
         let mut n8 = [0u8; 8];
         s.read_exact(&mut n8).await.map_err(|e| (format!("image encoder: {e}"), None))?;
@@ -247,12 +258,12 @@ async fn encode_with_limits<T: serde::Serialize>(
         let table = span_table_len(rows.len());
         let mut data = vec![0u8; table + total * IMAGE_DIM * 2];
         s.read_exact(&mut data[table..]).await.map_err(|e| (format!("image encoder: {e}"), None))?;
-        Ok::<_, (String, Option<(usize, usize)>)>((rows, hashes, data, limits))
+        Ok::<_, (String, Option<EncoderMeta>)>((rows, hashes, data, meta))
     };
-    let (rows, hashes, data, limits) = tokio::time::timeout(timeout, fut)
+    let (rows, hashes, data, meta) = tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| ("the image encoder timed out".to_string(), None))??;
-    Ok((Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, limits))
+    Ok((Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, meta))
 }
 
 
@@ -360,9 +371,10 @@ struct ImageCacheInner {
     bytes: usize,
     max_bytes: usize,
     clock: u64,
-    /// True once the live encoder has advertised both `max_rows` and `max_images`, confirming it
-    /// enforces `cached_images`/`cached_rows` against its live limits on partial and all-hit calls.
-    encoder_supports_cached_limits: bool,
+    /// Startup instance ID of the live encoder process whose embeddings are currently cached.
+    /// When the encoder restarts (new instance_id) or rolls back (None), cached entries are flushed
+    /// so new per-image limits (e.g. --max-bytes) and weights take effect immediately.
+    encoder_instance_id: Option<String>,
 }
 
 /// Bounded in-memory LRU cache of encoded image embedding rows inside `dsfront`.
@@ -378,7 +390,7 @@ impl ImageCache {
                 bytes: 0,
                 max_bytes,
                 clock: 0,
-                encoder_supports_cached_limits: false,
+                encoder_instance_id: None,
             }),
         }
     }
@@ -392,12 +404,28 @@ impl ImageCache {
         self.inner.lock().unwrap().max_bytes
     }
 
-    fn supports_cached_limits(&self) -> bool {
-        self.inner.lock().unwrap().encoder_supports_cached_limits
+    fn instance_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().encoder_instance_id.clone()
     }
 
-    fn set_supports_cached_limits(&self, v: bool) {
-        self.inner.lock().unwrap().encoder_supports_cached_limits = v;
+    /// Sync cached state with the live encoder's `instance_id`. Returns `true` if the encoder is
+    /// the same live instance; otherwise clears all cached embeddings and records the new instance.
+    fn sync_instance(&self, instance_id: Option<&str>) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(id) = instance_id {
+            if g.encoder_instance_id.as_deref() == Some(id) {
+                return true;
+            }
+            g.map.clear();
+            g.bytes = 0;
+            g.encoder_instance_id = Some(id.to_string());
+            false
+        } else {
+            g.map.clear();
+            g.bytes = 0;
+            g.encoder_instance_id = None;
+            false
+        }
     }
 
     fn get(&self, key: &[u8; 32]) -> Option<CachedImage> {
@@ -409,8 +437,11 @@ impl ImageCache {
         Some(entry.0.clone())
     }
 
-    fn put(&self, key: [u8; 32], img: CachedImage) {
+    fn put_for_instance(&self, instance_id: &str, key: [u8; 32], img: CachedImage) {
         let mut g = self.inner.lock().unwrap();
+        if g.encoder_instance_id.as_deref() != Some(instance_id) {
+            return;
+        }
         let sz = img.bytes.len();
         if g.max_bytes == 0 || sz > g.max_bytes {
             return;
@@ -433,10 +464,12 @@ impl ImageCache {
 
 /// Encode `records` using `cache` for inline images, calling the vision encoder only for misses
 /// (and a lightweight limit check when every image hits, so the live encoder always enforces its
-/// current `max_images`/`max_rows` caps before running the ViT or serving cache hits). Legacy
-/// encoders that do not advertise `max_rows` + `max_images` always receive the full request.
-/// Borrows miss records without cloning and reuses the reply buffer on the full-request path.
-/// Returns `(Encoded, cache_hits)`.
+/// current `max_images`/`max_rows` caps before running the ViT or serving cache hits). When the
+/// encoder restarts (new `instance_id`) or lacks live limit metadata (legacy encoder), cached
+/// entries are invalidated and the full request is sent so all encoder limits (`--max-bytes`,
+/// `--max-rows`, `--max-images`) are revalidated. Borrows miss records without cloning, copies
+/// misses directly from the encoder reply into the payload before allocating cache entries, and
+/// reuses the reply buffer on the full-request path. Returns `(Encoded, cache_hits)`.
 pub async fn encode_cached(
     cache: &ImageCache,
     addr: &str,
@@ -448,16 +481,17 @@ pub async fn encode_cached(
         return Err(format!("at most {MAX_IMAGES} images per request"));
     }
     let dsfront_max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
-    let cache_enabled = cache.max_bytes() > 0;
+    let cache_max_bytes = cache.max_bytes();
+    let cache_enabled = cache_max_bytes > 0;
+    let expected_instance = cache.instance_id();
     let t0 = Instant::now();
     let mut slots: Vec<Option<CachedImage>> = Vec::with_capacity(records.len());
     let mut keys: Vec<Option<[u8; 32]>> = Vec::with_capacity(records.len());
-    let mut miss_idx: Vec<usize> = Vec::new();
     let mut miss_recs: Vec<&Value> = Vec::new();
     let mut cached_rows: usize = 0;
     let mut hits: usize = 0;
 
-    for (i, rec) in records.iter().enumerate() {
+    for rec in records {
         let key = if cache_enabled { inline_cache_key(rec) } else { None };
         if let Some(k) = key {
             if let Some(hit) = cache.get(&k) {
@@ -473,96 +507,123 @@ pub async fn encode_cached(
         }
         slots.push(None);
         keys.push(key);
-        miss_idx.push(i);
         miss_recs.push(rec);
     }
 
-    // Try the partial/all-hit path only when the encoder has advertised live limit metadata
-    // (`max_rows` + `max_images`). It sends only borrowed miss records plus `(cached_images,
-    // cached_rows)` so the live encoder enforces its current caps before running ViT on any miss
-    // and on all-hit requests (where `miss_recs` is empty). If the encoder rolled back to a legacy
-    // version that omits limit metadata, fall back to the full-request path below.
-    if hits > 0 && cache.supports_cached_limits() {
-        if !miss_recs.is_empty() && cached_rows >= dsfront_max_rows {
-            return Err(format!("at most {dsfront_max_rows} image tokens per request (--max-image-rows)"));
-        }
-        match encode_with_limits(addr, &miss_recs, timeout, dsfront_max_rows, hits, cached_rows).await {
-            Ok((miss_enc, Some((enc_max_rows, enc_max_images)))) => {
-                if records.len() > MAX_IMAGES.min(enc_max_images) {
-                    return Err(format!("at most {} images per request", MAX_IMAGES.min(enc_max_images)));
-                }
-                let eff_max_rows = dsfront_max_rows.min(enc_max_rows);
-                let mut off = span_table_len(miss_enc.rows.len());
-                for (mi, &orig_i) in miss_idx.iter().enumerate() {
-                    let r = miss_enc.rows[mi];
-                    let h = miss_enc.hashes[mi];
-                    let nbytes = r as usize * IMAGE_DIM * 2;
-                    let bytes = Arc::new(miss_enc.data[off..off + nbytes].to_vec());
-                    off += nbytes;
-                    let ci = CachedImage { rows: r, hash: h, bytes };
-                    if let Some(k) = keys[orig_i] {
-                        cache.put(k, ci.clone());
+    // Try the partial/all-hit path only when we have a known live encoder instance_id. It sends
+    // only borrowed miss records plus `(cached_images, cached_rows)` so the live encoder enforces
+    // its current caps before running ViT on any miss and on all-hit requests (`miss_recs` empty).
+    // If the encoder restarted (instance_id changed) or rolled back to a legacy encoder (no meta),
+    // invalidate cached entries and fall through to the full-request path so every image is
+    // revalidated against the new encoder's limits (--max-bytes, --max-rows, --max-images).
+    if hits > 0 {
+        if let Some(expected) = expected_instance {
+            if !miss_recs.is_empty() && cached_rows >= dsfront_max_rows {
+                return Err(format!("at most {dsfront_max_rows} image tokens per request (--max-image-rows)"));
+            }
+            match encode_with_limits(addr, &miss_recs, timeout, dsfront_max_rows, hits, cached_rows).await {
+                Ok((miss_enc, Some(meta))) if meta.instance_id == expected => {
+                    if records.len() > MAX_IMAGES.min(meta.max_images) {
+                        return Err(format!("at most {} images per request", MAX_IMAGES.min(meta.max_images)));
                     }
-                    slots[orig_i] = Some(ci);
+                    let eff_max_rows = dsfront_max_rows.min(meta.max_rows);
+                    let miss_rows_sum: usize = miss_enc.rows.iter().map(|&r| r as usize).sum();
+                    let total_rows = cached_rows + miss_rows_sum;
+                    if total_rows > eff_max_rows {
+                        return Err(too_many_rows(eff_max_rows, total_rows));
+                    }
+                    let n = records.len();
+                    let mut rows = Vec::with_capacity(n);
+                    let mut hashes = Vec::with_capacity(n);
+                    let table = span_table_len(n);
+                    let mut data = vec![0u8; table + total_rows * IMAGE_DIM * 2];
+                    let mut at = table;
+                    let mut miss_i = 0usize;
+                    let mut miss_off = span_table_len(miss_enc.rows.len());
+                    let mut to_cache: Vec<([u8; 32], u32, u64, usize, usize)> = Vec::new();
+                    for i in 0..n {
+                        if let Some(ci) = slots[i].take() {
+                            let len = ci.bytes.len();
+                            rows.push(ci.rows);
+                            hashes.push(ci.hash);
+                            data[at..at + len].copy_from_slice(&ci.bytes);
+                            at += len;
+                        } else {
+                            let r = miss_enc.rows[miss_i];
+                            let h = miss_enc.hashes[miss_i];
+                            let len = r as usize * IMAGE_DIM * 2;
+                            rows.push(r);
+                            hashes.push(h);
+                            data[at..at + len].copy_from_slice(&miss_enc.data[miss_off..miss_off + len]);
+                            if cache_enabled && len <= cache_max_bytes {
+                                if let Some(k) = keys[i] {
+                                    to_cache.push((k, r, h, at, len));
+                                }
+                            }
+                            miss_off += len;
+                            miss_i += 1;
+                            at += len;
+                        }
+                    }
+                    // Free the encoder reply buffer before allocating per-entry cache buffers so
+                    // partial hits never hold three copies of the miss embeddings at once.
+                    drop(miss_enc);
+                    for (k, r, h, off, len) in to_cache {
+                        let bytes = Arc::new(data[off..off + len].to_vec());
+                        cache.put_for_instance(&expected, k, CachedImage { rows: r, hash: h, bytes });
+                    }
+                    return Ok((Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, hits));
                 }
-                let n = records.len();
-                let mut rows = Vec::with_capacity(n);
-                let mut hashes = Vec::with_capacity(n);
-                let mut total_rows: usize = 0;
-                for s in &slots {
-                    let ci = s.as_ref().unwrap();
-                    rows.push(ci.rows);
-                    hashes.push(ci.hash);
-                    total_rows += ci.rows as usize;
+                Ok((_, Some(meta))) => {
+                    // Encoder restarted: flush stale cache entries and revalidate the full request.
+                    cache.sync_instance(Some(&meta.instance_id));
                 }
-                if total_rows > eff_max_rows {
-                    return Err(too_many_rows(eff_max_rows, total_rows));
+                Ok((_, None)) => {
+                    // Encoder rolled back to a legacy version without live limit metadata.
+                    cache.sync_instance(None);
                 }
-                let table = span_table_len(n);
-                let mut data = vec![0u8; table + total_rows * IMAGE_DIM * 2];
-                let mut at = table;
-                for s in slots {
-                    let ci = s.unwrap();
-                    let len = ci.bytes.len();
-                    data[at..at + len].copy_from_slice(&ci.bytes);
-                    at += len;
+                Err((e, Some(meta))) if meta.instance_id == expected => return Err(e),
+                Err((_, Some(meta))) => {
+                    // Encoder restarted and rejected based on stale counts: flush & send full request.
+                    cache.sync_instance(Some(&meta.instance_id));
                 }
-                return Ok((Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, hits));
-            }
-            Ok((_, None)) => {
-                // Encoder no longer advertises live limits (e.g. rolled back to a legacy encoder).
-                cache.set_supports_cached_limits(false);
-            }
-            Err((e, Some(_))) => return Err(e),
-            Err((e, None)) => {
-                cache.set_supports_cached_limits(false);
-                if !is_request_error(&e) {
-                    return Err(e);
+                Err((e, None)) => {
+                    cache.sync_instance(None);
+                    if !is_request_error(&e) {
+                        return Err(e);
+                    }
                 }
-                // Request error without limit metadata (e.g. legacy encoder rejecting images=[]):
-                // fall through to send the full request so the legacy encoder validates every image.
             }
         }
     }
 
-    // Zero-copy full-request path (cold cache, all-URL requests, cache disabled, or legacy encoder).
-    let (enc, limits) = match encode_with_limits(addr, records, timeout, dsfront_max_rows, 0, 0).await {
+    // Zero-copy full-request path (cold cache, all-URL requests, cache disabled, encoder restart, or legacy encoder).
+    let (enc, meta) = match encode_with_limits(addr, records, timeout, dsfront_max_rows, 0, 0).await {
         Ok(v) => v,
-        Err((e, limits)) => {
-            cache.set_supports_cached_limits(is_request_error(&e) && limits.is_some());
+        Err((e, meta)) => {
+            if is_request_error(&e) {
+                cache.sync_instance(meta.as_ref().map(|m| m.instance_id.as_str()));
+            } else {
+                cache.sync_instance(None);
+            }
             return Err(e);
         }
     };
-    cache.set_supports_cached_limits(limits.is_some());
-    if cache_enabled {
-        let mut off = span_table_len(enc.rows.len());
-        for (i, (&r, &h)) in enc.rows.iter().zip(enc.hashes.iter()).enumerate() {
-            let nbytes = r as usize * IMAGE_DIM * 2;
-            if let Some(k) = keys[i] {
-                let bytes = Arc::new(enc.data[off..off + nbytes].to_vec());
-                cache.put(k, CachedImage { rows: r, hash: h, bytes });
+    let live_instance = meta.as_ref().map(|m| m.instance_id.as_str());
+    cache.sync_instance(live_instance);
+    if let Some(inst) = live_instance {
+        if cache_enabled {
+            let mut off = span_table_len(enc.rows.len());
+            for (i, (&r, &h)) in enc.rows.iter().zip(enc.hashes.iter()).enumerate() {
+                let nbytes = r as usize * IMAGE_DIM * 2;
+                if nbytes <= cache_max_bytes {
+                    if let Some(k) = keys[i] {
+                        let bytes = Arc::new(enc.data[off..off + nbytes].to_vec());
+                        cache.put_for_instance(inst, k, CachedImage { rows: r, hash: h, bytes });
+                    }
+                }
+                off += nbytes;
             }
-            off += nbytes;
         }
     }
     Ok((enc, 0))
@@ -857,12 +918,47 @@ pub(crate) mod tests {
     }
 
     fn reply_with_limits(rows: &[u32], max_rows: usize, max_images: usize) -> Value {
+        reply_with_meta(rows, max_rows, max_images, "inst-1")
+    }
+
+    fn reply_with_meta(rows: &[u32], max_rows: usize, max_images: usize, instance_id: &str) -> Value {
         json!({
             "ok": true,
             "max_rows": max_rows,
             "max_images": max_images,
+            "instance_id": instance_id,
             "images": rows.iter().enumerate().map(|(i, r)| json!({"rows": r, "hash": i})).collect::<Vec<_>>()
         })
+    }
+
+    /// Multi-request stand-in encoder that serves a sequence of `(reply, send_rows)` responses on one address.
+    async fn fake_encoder_seq(replies: Vec<(Value, bool)>) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let h = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (reply, send_rows) in replies {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut n4 = [0u8; 4];
+                s.read_exact(&mut n4).await.unwrap();
+                let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                s.read_exact(&mut body).await.unwrap();
+                seen.push(serde_json::from_slice(&body).unwrap());
+                let hdr = reply.to_string().into_bytes();
+                s.write_all(&(hdr.len() as u32).to_le_bytes()).await.unwrap();
+                s.write_all(&hdr).await.unwrap();
+                if send_rows {
+                    let rows: u64 = reply["images"].as_array().map_or(0, |a| a.iter().map(|i| i["rows"].as_u64().unwrap()).sum());
+                    let n = rows as usize * IMAGE_DIM * 2;
+                    s.write_all(&(n as u64).to_le_bytes()).await.unwrap();
+                    let _ = s.write_all(&row_bytes(n)).await;
+                } else {
+                    let _ = s.read(&mut [0u8; 1]).await;
+                }
+            }
+            seen
+        });
+        (addr, h)
     }
 
     #[tokio::test]
@@ -953,14 +1049,14 @@ pub(crate) mod tests {
         let r2 = json!({"url": "data:image/png;base64,CAP_TWO"});
         let r3 = json!({"url": "data:image/png;base64,CAP_THREE"});
 
-        // Encoder advertises max_rows=100, max_images=2 (lower than dsfront's 200 / 100)
-        let reply1 = json!({"ok": true, "max_rows": 100, "max_images": 2, "images": [{"rows": 60, "hash": 11}]});
+        // Encoder instance "inst-1" advertises max_rows=100, max_images=2
+        let reply1 = json!({"ok": true, "max_rows": 100, "max_images": 2, "instance_id": "inst-1", "images": [{"rows": 60, "hash": 11}]});
         let (addr1, _enc1) = fake_encoder(reply1, true).await;
         let (_, h1) = encode_cached(&cache, &addr1, &[r1.clone()], T, 200).await.unwrap();
         assert_eq!(h1, 0);
 
         // Warm request with 3 images sends cached_images=1 + 2 misses -> live encoder rejects with max_images=2
-        let reject_imgs = json!({"ok": false, "max_rows": 100, "max_images": 2, "error": "between 1 and 2 images per request"});
+        let reject_imgs = json!({"ok": false, "max_rows": 100, "max_images": 2, "instance_id": "inst-1", "error": "between 1 and 2 images per request"});
         let (addr_rej, enc_rej) = fake_encoder(reject_imgs, false).await;
         let err_imgs = encode_cached(&cache, &addr_rej, &[r1.clone(), r2.clone(), r3.clone()], T, 200).await.unwrap_err();
         assert!(err_imgs.contains("between 1 and 2 images per request"), "{err_imgs}");
@@ -969,8 +1065,8 @@ pub(crate) mod tests {
         assert_eq!(sent_rej["cached_images"], json!(1));
         assert_eq!(sent_rej["images"].as_array().unwrap().len(), 2);
 
-        // Warm request with 60 cached + 60 miss passes cached_rows=60 so live encoder can reject before ViT
-        let reject_rows = json!({"ok": false, "code": "too_many_rows", "max_rows": 100, "max_images": 2, "error": "at most 100 image tokens per request; the first 2 of 2 images already take 120"});
+        // Warm request with 60 cached + 60 miss passes cached_rows=60 so live encoder rejects before ViT
+        let reject_rows = json!({"ok": false, "code": "too_many_rows", "max_rows": 100, "max_images": 2, "instance_id": "inst-1", "error": "at most 100 image tokens per request; the first 2 of 2 images already take 120"});
         let (addr2, enc2) = fake_encoder(reject_rows, false).await;
         let err_rows = encode_cached(&cache, &addr2, &[r1.clone(), r2.clone()], T, 200).await.unwrap_err();
         assert!(err_rows.starts_with("at most 100 image tokens per request"), "{err_rows}");
@@ -979,22 +1075,32 @@ pub(crate) mod tests {
         assert_eq!(sent2["cached_rows"], json!(60));
         assert_eq!(sent2["max_rows"], json!(200));
 
-        // Encoder restarts with raised caps (max_rows=500, max_images=10): partial-hit succeeds immediately
-        let reply_raised = json!({"ok": true, "max_rows": 500, "max_images": 10, "images": [{"rows": 60, "hash": 22}, {"rows": 60, "hash": 33}]});
-        let (addr3, _enc3) = fake_encoder(reply_raised, true).await;
+        // Encoder restarts as "inst-2" with lower --max-bytes: warm all-hit check sees new instance_id,
+        // flushes dsfront's cache, and resends the full image so the new encoder rejects it.
+        let (addr_restart, enc_restart) = fake_encoder_seq(vec![
+            (reply_with_meta(&[], 100, 2, "inst-2"), true),
+            (json!({"ok": false, "max_rows": 100, "max_images": 2, "instance_id": "inst-2", "error": "image larger than 1024 bytes"}), false),
+        ])
+        .await;
+        let err_bytes = encode_cached(&cache, &addr_restart, &[r1.clone()], T, 200).await.unwrap_err();
+        assert!(err_bytes.contains("image larger than 1024 bytes"), "{err_bytes}");
+        assert!(is_request_error(&err_bytes));
+        let seen = enc_restart.await.unwrap();
+        assert_eq!(seen.len(), 2, "instance_id change must flush cache and resend full request");
+        assert_eq!(seen[0]["images"], json!([]));
+        assert_eq!(seen[1]["images"], json!([r1]));
+
+        // Encoder restarts as "inst-3" with raised caps (max_rows=500, max_images=10): full request succeeds
+        let (addr3, _enc3) = fake_encoder(reply_with_meta(&[60, 60, 60], 500, 10, "inst-3"), true).await;
         let (enc_ok, h3) = encode_cached(&cache, &addr3, &[r1.clone(), r2.clone(), r3.clone()], T, 200).await.unwrap();
-        assert_eq!(h3, 1);
+        assert_eq!(h3, 0);
         assert_eq!(enc_ok.rows, vec![60, 60, 60]);
 
-        // All-hit warm request revalidates live caps (lowered back to 100 after idle restart -> rejected!)
-        let reject_lowered = json!({"ok": false, "code": "too_many_rows", "max_rows": 100, "max_images": 10, "error": "at most 100 image tokens per request; the cached 3 of 3 images already take 180"});
-        let (addr4, enc4) = fake_encoder(reject_lowered, false).await;
-        let err_lowered = encode_cached(&cache, &addr4, &[r1, r2, r3], T, 200).await.unwrap_err();
-        assert!(err_lowered.starts_with("at most 100 image tokens per request"), "{err_lowered}");
-        assert!(is_request_error(&err_lowered));
-        let sent4 = enc4.await.unwrap();
-        assert_eq!(sent4["images"], json!([]));
-        assert_eq!(sent4["cached_images"], json!(3));
-        assert_eq!(sent4["cached_rows"], json!(180));
+        // Subsequent warm request against "inst-3" serves all 3 from cache after 0-image live check
+        let (addr4, enc4) = fake_encoder(reply_with_meta(&[], 500, 10, "inst-3"), true).await;
+        let (enc_warm, h4) = encode_cached(&cache, &addr4, &[r1, r2, r3], T, 200).await.unwrap();
+        assert_eq!(h4, 3);
+        assert_eq!(enc_warm.rows, vec![60, 60, 60]);
+        assert_eq!(enc4.await.unwrap()["images"], json!([]));
     }
 }
