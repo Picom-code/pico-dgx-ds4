@@ -77,6 +77,8 @@ pub struct App {
     pub gate: Arc<Gate>,
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
+    /// vision: bounded LRU cache of encoded image rows keyed by inline image SHA-256
+    pub image_cache: crate::vision::ImageCache,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
@@ -87,7 +89,8 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        let image_cache = crate::vision::ImageCache::from_env();
+        Arc::new(App { cfg, tok, engine, gate, image_rows, image_cache, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -654,6 +657,7 @@ struct Gen {
     session_id: u64,
     prompt_text: String,
     prompt_ids: Vec<u32>,
+    prompt_images: Vec<crate::session::ImageSpanMeta>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -750,7 +754,7 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                    self.app.sessions.lock().unwrap().finish_with_images(self.session_id, &self.prompt_text, &self.prompt_ids, &self.prompt_images, &self.ids, &self.app.tok);
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
@@ -802,7 +806,7 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+            self.app.sessions.lock().unwrap().finish_with_images(self.session_id, &self.prompt_text, &self.prompt_ids, &self.prompt_images, &self.ids, &self.app.tok);
         }
     }
 }
@@ -891,6 +895,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
+        prompt_images: Vec::new(),
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -907,70 +912,87 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     })
 }
 
-/// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
-/// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
-/// never sees, so text requests' prefix reuse is untouched.
+/// A request with images (docs/vision.md): encodes uncached images via the vision encoder, matches
+/// and keeps its session in `SessionTable` (with image-hash prefix guards), and submits with
+/// `FLAG_KEEP | FLAG_IMAGES` so multi-turn multimodal conversations reuse their KV cache.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
+    let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
     };
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let enc = crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
-    })?;
-    let ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
-    };
-    let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
+    let (enc, cache_hits) = crate::vision::encode_cached(&app.image_cache, &addr, &p.images, image_timeout, app.cfg.max_image_rows)
+        .await
+        .map_err(|e| if crate::vision::is_request_error(&e) { bad(e) } else { unavailable(e) })?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
     // the encoder has said what the images really take: hold that, not the estimate
     if let Some(held) = &p.rows_held {
         held.shrink_to(n_rows as usize);
     }
-    let ctx = info.max_context as usize;
-    if ids.len() >= ctx {
-        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
+    let img_specs: Vec<(u32, u64)> = enc.rows.iter().copied().zip(enc.hashes.iter().copied()).collect();
+    let (plan, released, img_spans) = {
+        let app2 = app.clone();
+        let text = p.prompt.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut t = app2.sessions.lock().unwrap();
+            t.plan_with_images(&text, &img_specs, &app2.tok, app2.cfg.tokenize_threads)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        .map_err(bad)?
+    };
+    for s in released {
+        app.engine.release(s);
     }
-    let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
+    let ctx = info.max_context as usize;
+    if plan.ids.len() >= ctx {
+        app.sessions.lock().unwrap().abandon(plan.session_id);
+        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", plan.ids.len())));
+    }
+    let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let session_id = (1u64 << 63) | u64::from_str_radix(&app.random_hex(15), 16).unwrap_or(1);
+    let starts: Vec<u32> = img_spans.iter().map(|s| s.token_start as u32).collect();
     let submit = Submit {
         req_id: 0,
-        session_id,
-        base_session_id: 0,
+        session_id: plan.session_id,
+        base_session_id: plan.base_session_id,
         seed: p.seed.unwrap_or(0),
         temperature: p.temperature,
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
+        flags: FLAG_KEEP | crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
         n_top_logprobs: 0,
-        prefix_hint: 0,
+        prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
+        prompt: plan.ids.clone(),
+        images: Some(crate::vision::payload(&starts, enc)),
         prediction: Vec::new(),
     };
-    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e))?;
+    let (req_id, rx) = match app.engine.submit(submit) {
+        Ok(x) => x,
+        Err(e) => {
+            app.sessions.lock().unwrap().abandon(plan.session_id);
+            return Err(unavailable(e));
+        }
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept)",
-        ids.len()
+        "req {req_id} images: {n_images} ({n_rows} rows, {cache_hits} cached), encoder {encoder_ms:.0} ms; plan: {}",
+        plan.describe(p.prompt.len())
     );
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
-        session_id,
+        session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
-        prompt_ids: ids,
+        prompt_ids: plan.ids,
+        prompt_images: img_spans,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),

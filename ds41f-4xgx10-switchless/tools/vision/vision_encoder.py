@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
 import threading
 import time
 from pathlib import Path
@@ -85,8 +86,13 @@ assert args.vision_n_layers > 0
 
 _model = None
 _lock = threading.Lock()
+_cache_lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+# Bounded SHA-256 LRU cache of encoded image spans: sha256(raw) -> (rows, hash64, grid, blob_bytes)
+_cache_max_bytes = max(0, int(os.environ.get("VISION_CACHE_MB", "512"))) << 20
+_cache = OrderedDict()
+_cache_bytes = 0
 
 
 def log(*x):
@@ -282,16 +288,69 @@ def row_limit(req):
     return limit
 
 
+def _cache_get(sha):
+    with _cache_lock:
+        v = _cache.get(sha)
+        if v is not None:
+            _cache.move_to_end(sha)
+        return v
+
+
+def _cache_put(sha, entry):
+    global _cache_bytes
+    if _cache_max_bytes <= 0:
+        return
+    sz = len(entry[3])
+    if sz > _cache_max_bytes:
+        return
+    with _cache_lock:
+        old = _cache.pop(sha, None)
+        if old is not None:
+            _cache_bytes -= len(old[3])
+        while _cache and _cache_bytes + sz > _cache_max_bytes:
+            _, ev = _cache.popitem(last=False)
+            _cache_bytes -= len(ev[3])
+        _cache[sha] = entry
+        _cache_bytes += sz
+
+
 def handle(req):
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
-    with _lock:
-        for k, r in enumerate(recs, 1):
-            t0 = time.time()
-            raw = fetch(r)
+    hits = 0
+    for k, r in enumerate(recs, 1):
+        t0 = time.time()
+        raw = fetch(r)
+        sha = hashlib.sha256(raw).digest()
+        cached = _cache_get(sha)
+        if cached is not None:
+            rows, h64, g, blob = cached
+            total += rows
+            if total > limit:
+                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                  % (limit, k, len(recs), total))
+            blobs.append(blob)
+            ms = 1e3 * (time.time() - t0)
+            out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+            hits += 1
+            continue
+        with _lock:
+            # Re-check in case another thread encoded the same image while we waited for _lock
+            cached = _cache_get(sha)
+            if cached is not None:
+                rows, h64, g, blob = cached
+                total += rows
+                if total > limit:
+                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                      % (limit, k, len(recs), total))
+                blobs.append(blob)
+                ms = 1e3 * (time.time() - t0)
+                out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+                hits += 1
+                continue
             patches, types, grid = measure(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -300,12 +359,16 @@ def handle(req):
             span, g = encode(patches, types, grid)
             assert span.shape[0] == types.numel(), (span.shape, types.numel())
             torch.cuda.synchronize()
-            ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+            blob = span.view(torch.int16).cpu().numpy().tobytes()
+            rows = span.shape[0]
+        h64 = int.from_bytes(sha[:8], "little")
+        _cache_put(sha, (rows, h64, g, blob))
+        ms = 1e3 * (time.time() - t0)
+        blobs.append(blob)
+        out.append({"rows": rows, "hash": h64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+        log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+    if hits:
+        log(f"cache hit {hits}/{len(recs)} images ({_cache_bytes / 1048576:.1f} MiB resident)")
     return out, b"".join(blobs)
 
 

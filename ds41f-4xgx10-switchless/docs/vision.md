@@ -23,18 +23,27 @@ decode: untouched (no flag, no branch, same graphs)
   3.8k patches on GB10); the shim passes contiguous 4D views and gets the flash kernel (0.65 ms), same values to
   bf16 rounding. http(s) URLs are fetched with a size cap and only from public addresses (no SSRF into the LAN).
 - **dsfront**: with `--vision-addr HOST:PORT`, `image_url` and `image` parts are accepted (without it they are
-  refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). An image
-  request gets a session of its own that is not kept and never enters the text session table, so text prefix reuse
-  is unaffected (and image turns are not prefix-cached; v1).
+  refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). Inline
+  images (`data:` URLs / base64) are cached by content SHA-256 in a bounded in-memory LRU (`DSGB10_VISION_CACHE_MB`,
+  default `512` MiB; `0` disables), so only newly introduced images hit the vision encoder. Image requests participate
+  in `SessionTable` with `FLAG_KEEP | FLAG_IMAGES` and record each image span's `(byte_start, byte_end, token_start,
+  rows, hash)`: prefix matching clamps before the first image span whose position, row count, or hash differs, so
+  different images with identical token counts never alias each other's KV cache. (Image sessions are omitted from
+  on-disk `front.table` / `keep_index` saves to keep restart files backward-compatible.)
 - **Protocol**: `SubmitFlags::kFlagImages = 8`; after `prompt[]`: `u32 n`, `ImageSpan {u32 start, u32 rows,
   u64 hash}[n]`, then the rows. A text SUBMIT is byte-identical to before.
-- **Engine**: rank 0 checks that every span covers image ids only, broadcasts the spans and rows (`kCmdImages`,
-  ~25-45 ms for 200-450 rows), and marks span positions -1 in the Engram history. The prefill chunk embeds as
-  before, then overwrites the span rows; the MoE router reruns `router_topk` with `bias_vl` on span rows only
-  (model.py `Gate`); Engram's value contribution is zeroed on span rows and their n-grams are dead
-  (model.py `token_mask`), via the existing `live` rule in `hash_positions` (a negative id is dead). Span rows always
-  take the chunk path (the small-rows step path has no injection). After the prompt, the spans are cleared.
-  Every new line of engine code is behind `!img_span.empty()` or the flag.
+- **Engine**: rank 0 checks that every span covers image ids only, tracks per-session `img_spans` to guard prefix
+  reuse against image-hash mismatches, skips broadcasting spans already covered by the reused prefix `q` (`start +
+  rows <= q`, zero RDMA traffic on warm turns), broadcasts only uncached spans and rows (`kCmdImages`, ~25-45 ms for
+  200-450 rows), and marks span positions -1 in the Engram history. The prefill chunk embeds as before, then
+  overwrites the span rows; the MoE router reruns `router_topk` with `bias_vl` on span rows only (model.py `Gate`);
+  Engram's value contribution is zeroed on span rows and their n-grams are dead (model.py `token_mask`), via the
+  existing `live` rule in `hash_positions` (a negative id is dead). Span rows always take the chunk path (the
+  small-rows step path has no injection). After the prompt, the spans are cleared. Every new line of engine code is
+  behind `!img_span.empty()` or the flag.
+- **Encoder cache**: `tools/vision/vision_encoder.py` also keeps a bounded SHA-256 LRU cache (`VISION_CACHE_MB`,
+  default `512` MiB; `0` disables) for fetched URLs and uncached callers, acquiring the GPU encode lock only on
+  cache misses.
 
 The served checkpoint's vision tensors and `bias_vl` are byte-identical to stock 1017.
 
