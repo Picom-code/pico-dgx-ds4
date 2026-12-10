@@ -25,14 +25,16 @@ any kernel was written. When it was written the engine ran one request at a time
     after another, alone with drafts, they decode at 93.4.
   - Departures from the plan:
     - A new request's prefill runs whole while the others wait (prefill first), not in chunks of
-      2,048 rows between their steps.
+      2,048 rows between their steps. `--prefill-chunk N` (off by default) now interleaves them:
+      [The prefill interleave](#the-prefill-interleave).
     - The last request decoding in a batch leaves it, to go on alone with drafts.
     - With more requests than slots, they take turns of `--slice` tokens, as in B1.
   - Open:
     - A request's drafter windows miss the positions it decoded in a batch. When it goes on alone, its
       first drafts see stale windows: they are still verified, so only acceptance suffers, until the
       windows fill again.
-    - The 2,048-row prefill interleave.
+    - The 2,048-row prefill interleave: built opt-in (`--prefill-chunk`), not yet measured on the ring
+      ([The prefill interleave](#the-prefill-interleave)).
 - **B3** was estimated from measured step times and acceptance on 2026-10-12 ([B3 from
   measurements](#b3-from-measurements)): with 2–4 agent sessions decoding at once, 18–32 % more in all
   than the better of B1 and B2, and one session alone unchanged. The owner ran several agents at once
@@ -372,6 +374,46 @@ struct CompressorCarry { ...; const int* slot = nullptr; size_t stride = 0; };  
   81f772ab79a950e4, for each slot and in mixed batches.
 - `serve_test.py` (exact and `--ced`) and `disk_test.py`.
 - The soak with three and more clients: time to first token, decode per session, memory, no errors.
+
+## The prefill interleave
+
+`--prefill-chunk N` (serve; default 0, off) builds item 3 of [What it would take](#what-it-would-take)
+as the scheduler's choice, with no change to the model or the kernels (`engine/server/interleave.h`,
+`serve.cpp` `go` and `interleave`).
+
+- While other requests decode, a request's first run prefills in chunks of at most N rows (at most
+  `--prefill-rows`). After each chunk but the last, the requests decoding (those in the turns whose
+  sessions are live in slots of their own) run up to `--prefill-decode` tokens each (default 4),
+  together through `batch_loop` / `spec_batch_loop` or one alone through the decode loop, as a run
+  would. Then they go back to the front of the turns, and the next chunk runs.
+- Nobody decoding, or N = 0: the chunks are `--prefill-rows`, as before, and nothing yields. A tail of
+  at most half a chunk joins the chunk before it, so the prompt's first token is not delayed by a yield
+  just before the end.
+- A new submit does not pause those short runs; it waits for the prefill's end, as before
+  (admitting short new requests between chunks, as issue #11 asks, is a further step: their prefill
+  would share the prefill path's buffers, Engram sets and CED records with the one in progress).
+- What stays correct across the yields:
+  - every chunk names its slot (`use_slot` through `Cmd::slot`), and so does every step, on every
+    rank in the same command order, so the other ranks need no change;
+  - the prompt's tokens (`set_tokens`, the slot's Engram history) and images (`set_images`) stay set:
+    the steps read neither;
+  - the chunk drains before the steps run, and a chunk before a yield starts no Engram lookups for the
+    next one (`Cmd::next` 0), so the steps' lookups do not queue behind them; the next chunk starts its
+    own;
+  - CED's kept rows and run of positions (`Prefill::ced_rows`, `ced_end`) are the prefill path's, which
+    no step touches, so the replay still finds 128 positions from one run of chunks;
+  - the prefilling session is live in its slot, so every command pins it in the store, and it is in
+    flight, so `evict` passes it by.
+- Cost: each yield costs its steps (about 70–90 ms a step at 6–8 rows) plus a command and a drain;
+  smaller chunks run slower per row. At about 8k rows/s, 2,048-row chunks with 4 tokens each give the
+  decoders roughly half of the time, 8,192-row chunks roughly a quarter. The DONE frame's
+  prefill time of the prefilling request includes the others' runs; the log line `prefill interleave`
+  gives them.
+- Checks it needs on the ring: greedy hashes with and without the flag, for the prefilling request and
+  for each decoder (chunk size changes which rank computes a row, not the row's arithmetic, but that
+  has to be measured), `serve_test.py` exact and `--ced`, `batch_test.py`, a vision request prefilling
+  while others decode, and the soak with a long cold prompt arriving while three or more stream.
+  `engine/server/tests/interleave_test.cpp` checks the chunk plan on a host.
 
 ## The soak with four and six clients
 
