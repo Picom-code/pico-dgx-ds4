@@ -10,6 +10,8 @@
 // per step (batch_loop), or alone through the speculative loop (with drafts). A request that comes while
 // others decode pauses them (prefill first), if it can have a slot: a free one, one whose session no
 // request uses, or, with time-slicing (--slice), the slot of the paused request whose turn comes last.
+// With --prefill-chunk (interleave.h) the others do not wait for the whole prefill: it runs in chunks of
+// that many rows, and after each one the requests decoding run --prefill-decode tokens (interleave).
 // While more requests decode than there are slots, they take turns of --slice tokens. One slot is B1:
 // one request decodes at a time, and a new one pauses it.
 //
@@ -48,6 +50,7 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "server/interleave.h"
 
 #include <poll.h>
 #include <signal.h>
@@ -474,6 +477,8 @@ struct Turn {
   double ops_ms = 0, ops_gpu_ms = 0, rows_ms = 0, tail_ms = 0, dec1_ms = -1;
   float pf[4] = {};
   int chunks = 0;
+  int il_runs = 0, il_tokens = 0;  // the prefill interleave: the others' runs between this prompt's chunks, their tokens
+  double il_ms = 0;                // and their time (inside this request's prefill time)
   bool pending = false;  // the last chunk's split, read once the first token is out
   void add_split(const model::Model& m) {
     float f[4];
@@ -1156,7 +1161,10 @@ class Server {
       if (!f.rq.spans.empty()) images(f.rq);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
-    // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
+    // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step. The prefill interleave (a
+    // first run's: a resume runs inside run(), whose flights are out of the turns): while others decode,
+    // chunks of prefill_chunk rows, and their tokens after each chunk but the last
+    const bool il = !resume && o_.prefill_chunk > 0 && o_.prefill_decode > 0;
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
@@ -1166,7 +1174,9 @@ class Server {
         cancelled = true;
         break;
       }
-      const int R = std::min(o_.prefill_rows, n - pos);
+      const bool dec = il && decoders(s) > 0;
+      const ChunkPlan cp = plan_chunk(pos, n, o_.prefill_rows, il ? o_.prefill_chunk : 0, dec);
+      const int R = cp.rows;
       const bool last = pos + R == n;
       Cmd c{};
       c.slot = s;
@@ -1197,7 +1207,10 @@ class Server {
         c.op = kCmdPrefill;
         c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0);
         const int rest = n - pos - R;
-        c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
+        // the next chunk's Engram lookups start now, unless the others' steps go between (they would queue behind
+        // them in the store; the next chunk then starts its own)
+        const int nx = il ? plan_chunk(pos + R, n, o_.prefill_rows, o_.prefill_chunk, dec).rows : std::min(o_.prefill_rows, rest);
+        c.next = !cp.yield && (rest > o_.small_rows || ((ced || !step_ok) && rest > 0)) ? nx : 0;
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -1212,7 +1225,11 @@ class Server {
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
+      if (cp.yield && !Io::cancelled(f.rq)) interleave(s, tu);  // the chunk drained: the others' tokens now
     }
+    if (tu.il_runs)
+      std::printf("serve: req %llu prefill interleave: %d runs of the others between its chunks, %d tokens, %.1f ms\n",
+                  (unsigned long long)h.req_id, tu.il_runs, tu.il_tokens, tu.il_ms);
     if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
@@ -1364,6 +1381,53 @@ class Server {
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
   }
 
+  // The prefill interleave: the requests in the turns that could decode now, beside a prefill in slot s:
+  // their sessions live in slots of their own (one whose slot the new request took resumes later, in run()).
+  bool can_interleave(const Flight& f, int s) const {
+    const auto it = sess_.find(f.rq.h.session_id);
+    return it != sess_.end() && it->second.slot >= 0 && it->second.slot != s && fits(it->second.slot, need_of(f)) &&
+           !Io::cancelled(f.rq);
+  }
+  int decoders(int s) const {
+    int k = 0;
+    for (const Flight& f : rot_) k += can_interleave(f, s);
+    return k;
+  }
+  // Between two chunks of a prefill in slot s (the chunk drained): those requests decode up to
+  // prefill_decode tokens each, together (batch_loop) or one alone, as a run would; a new submit does not
+  // pause them (the prefill goes on next, and the submit waits for its end as before). Then they go back
+  // to the front of the turns in their order; those that ended finish. The prefill's own state is not
+  // touched: every chunk names its slot (use_slot), its tokens and images stay set (the steps read neither),
+  // its Engram set and CED rows are the prefill path's buffers, and its session stays pinned (live in s).
+  void interleave(int s, Turn& tu) {
+    std::vector<Flight> fl;
+    for (auto it = rot_.begin(); it != rot_.end() && fl.size() < slot_.size();) {
+      if (!can_interleave(*it, s)) {
+        ++it;
+        continue;
+      }
+      fl.push_back(std::move(*it));
+      it = rot_.erase(it);
+    }
+    if (fl.empty()) return;
+    const double t0 = now_s();
+    std::vector<size_t> out0(fl.size());
+    for (size_t k = 0; k < fl.size(); ++k) fl[k].paused_s += t0 - fl[k].t_paused, out0[k] = fl[k].out.size();
+    std::vector<uint32_t> why(fl.size());
+    if (fl.size() == 1) why[0] = decode_one(fl[0], true, o_.prefill_decode, true);
+    else decode_batch(fl, true, why, o_.prefill_decode, true);
+    std::vector<Flight> back;
+    for (size_t k = 0; k < fl.size(); ++k) {
+      tu.il_tokens += (int)(fl[k].out.size() - out0[k]);
+      fl[k].t_paused = now_s();
+      if (why[k] == kPaused || why[k] == kTurn) back.push_back(std::move(fl[k]));
+      else finish(fl[k], why[k]);
+    }
+    for (auto it = back.rbegin(); it != back.rend(); ++it) rot_.push_front(std::move(*it));
+    ++tu.il_runs;
+    tu.il_ms += 1e3 * (now_s() - t0);
+  }
+
   // Session S's history for a run that feeds the flight's next token at pos: the positions before it (one
   // more, the token's own, when a run before fed it: it goes in again, with the same KV).
   void rejoin(Session& S, int pos, uint64_t req) {
@@ -1374,8 +1438,9 @@ class Server {
   }
 
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
-  // next token on. Its end (fe::k*), or kPaused / kTurn.
-  uint32_t decode_one(Flight& f, bool turns) {
+  // next token on. Its end (fe::k*), or kPaused / kTurn. cap > 0: at most cap tokens (the prefill
+  // interleave), and with hold a new submit does not pause it.
+  uint32_t decode_one(Flight& f, bool turns, int cap = 0, bool hold = false) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find(h.session_id);
     const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1, max_new = (int)h.max_new_tokens;
@@ -1387,7 +1452,7 @@ class Server {
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
-    c.max_new = turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
+    c.max_new = cap > 0 ? std::min(left, cap) : turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
     c.limit = m_.slot_ctx(S->slot);
     c.n_stop = (int)f.rq.stop.size();
     std::copy(f.rq.stop.begin(), f.rq.stop.end(), c.stop);
@@ -1416,7 +1481,7 @@ class Server {
       }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
-      if (!ctl && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
+      if (!hold && !ctl && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
       }
@@ -1444,7 +1509,8 @@ class Server {
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
   // (spec_batch_loop, B3) when the server has them and the batch is small enough for a draft each; with
   // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
-  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why) {
+  // cap and hold: as decode_one's.
+  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, int cap = 0, bool hold = false) {
     const int n = (int)fl.size();
     const bool drafts = o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
@@ -1457,7 +1523,7 @@ class Server {
       BatchEntry& x = e[k];
       x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back();
       const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
-      x.max_new = turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
+      x.max_new = cap > 0 ? std::min(left, cap) : turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
       x.limit = m_.slot_ctx(S[k]->slot), x.snap_every = o_.snap_every;
       x.n_stop = (int)f.rq.stop.size();
       std::copy(f.rq.stop.begin(), f.rq.stop.end(), x.stop);
@@ -1511,7 +1577,7 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      if (!(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
+      if (!hold && !(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
         m_.set_ctl(ctl |= kCtlPause);
     };
     std::vector<BatchEnd> end(n);

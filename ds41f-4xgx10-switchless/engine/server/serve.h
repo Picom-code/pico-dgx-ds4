@@ -25,6 +25,12 @@ struct ServeOptions {
                                    // decoding and is prefilled; while more of them decode than there are
                                    // slots (Model::slots), they take turns of this many tokens. 0: no turns
                                    // (a request that would need the slot of another in flight waits)
+  // The prefill interleave (interleave.h, docs/batching.md): while other requests decode, a first run
+  // prefills in chunks of at most prefill_chunk rows (at most prefill_rows), and after each chunk but
+  // the last the requests decoding run up to prefill_decode tokens each. 0: off (prefill first: they
+  // pause for the whole prefill)
+  int prefill_chunk = 0;
+  int prefill_decode = 4;
   // Kept sessions (docs/engine.md): a planned stop (SIGTERM) spills the sessions in device memory to the
   // disk tier, the most recently used first, up to keep_bytes (0: nothing is kept), and writes every
   // kept session's history to keep_index (beside the disk tier's files); the next start takes them back
