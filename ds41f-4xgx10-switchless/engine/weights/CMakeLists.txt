@@ -25,3 +25,9 @@ target_link_libraries(dsw_kcheck PRIVATE dsw_loader dsk_kernels)
 # the loader refuses another rank's file (host only: tests/rank_test.cpp)
 add_executable(dsw_rank_test tests/rank_test.cpp)
 target_link_libraries(dsw_rank_test PRIVATE dsw_loader)
+
+add_executable(dsw_patch patch.cpp)
+target_link_libraries(dsw_patch PRIVATE dsw_host)
+
+add_executable(dsw_patch_test tests/patch_test.cpp)
+target_link_libraries(dsw_patch_test PRIVATE dsw_host)
