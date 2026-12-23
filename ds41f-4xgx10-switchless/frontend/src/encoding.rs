@@ -301,12 +301,193 @@ pub fn tool_calls_to_openai_format(calls: &[(String, String)]) -> Vec<Value> {
         .collect()
 }
 
+/// Deterministic zero-dependency sanitizer for malformed `string="false"` DSML values:
+/// repairs nested Python literals (`True`/`False`/`None`), single-quoted Python strings,
+/// trailing commas before `}`/`]`, top-level Python tuples `(a, b)`, and nested DSML tag leakage
+/// (`" string="false">`, `" string="true">`). Returns `Some(valid_json)` only if the repaired text
+/// parses cleanly as strict RFC 8259 JSON.
+fn repair_non_string_json(t: &str) -> Option<String> {
+    let mut pre = if t.contains("\" string=\"") {
+        let mut s = t.replace("\" string=\"false\">", "\": ");
+        while let Some(pos) = s.find("\" string=\"true\">") {
+            let after_idx = pos + "\" string=\"true\">".len();
+            let rest = &s[after_idx..];
+            let trimmed_rest = rest.trim_start();
+            if trimmed_rest.starts_with('"') {
+                s.replace_range(pos..after_idx, "\": ");
+            } else {
+                let end_rel = rest.find([',', '}', ']']).unwrap_or(rest.len());
+                let raw_val = rest[..end_rel].trim();
+                let mut quoted = String::with_capacity(raw_val.len() + 5);
+                quoted.push_str("\": ");
+                quoted.push_str(&to_json(&Value::String(raw_val.to_string())));
+                s.replace_range(pos..after_idx + end_rel, &quoted);
+            }
+        }
+        s
+    } else {
+        t.to_string()
+    };
+    if serde_json::from_str::<Value>(&pre).is_ok() {
+        return Some(pre);
+    }
+    if pre.starts_with('(') && pre.ends_with(')') && pre.len() >= 2 {
+        pre.replace_range(0..1, "[");
+        let last = pre.len() - 1;
+        pre.replace_range(last..last + 1, "]");
+    }
+    let bytes = pre.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+    let mut in_double = false;
+    while i < n {
+        let b = bytes[i];
+        if in_double {
+            let ch = pre[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            out.push(ch);
+            if b == b'\\' && i + 1 < n {
+                let next_ch = pre[i + 1..].chars().next().unwrap();
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += ch_len;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_double = true;
+                out.push('"');
+                i += 1;
+            }
+            b'\'' => {
+                out.push('"');
+                i += 1;
+                let mut closed = false;
+                while i < n {
+                    let ch = pre[i..].chars().next().unwrap();
+                    let clen = ch.len_utf8();
+                    if ch == '\\' && i + 1 < n {
+                        let esc = pre[i + 1..].chars().next().unwrap();
+                        let elen = esc.len_utf8();
+                        match esc {
+                            '\'' => out.push('\''),
+                            '"' => out.push_str("\\\""),
+                            '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u' => {
+                                out.push('\\');
+                                out.push(esc);
+                            }
+                            _ => {
+                                out.push_str("\\\\");
+                                out.push(esc);
+                            }
+                        }
+                        i += 1 + elen;
+                    } else if ch == '\'' {
+                        out.push('"');
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if ch == '"' {
+                        out.push_str("\\\"");
+                        i += 1;
+                    } else if ch == '\n' {
+                        out.push_str("\\n");
+                        i += 1;
+                    } else if ch == '\r' {
+                        out.push_str("\\r");
+                        i += 1;
+                    } else if ch == '\t' {
+                        out.push_str("\\t");
+                        i += 1;
+                    } else {
+                        out.push(ch);
+                        i += clen;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b',' => {
+                let mut j = i + 1;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && matches!(bytes[j], b'}' | b']') {
+                    i += 1;
+                } else {
+                    out.push(',');
+                    i += 1;
+                }
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                match &pre[start..i] {
+                    "True" => out.push_str("true"),
+                    "False" => out.push_str("false"),
+                    "None" => out.push_str("null"),
+                    word => out.push_str(word),
+                }
+            }
+            _ => {
+                let ch = pre[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch_len(ch);
+            }
+        }
+    }
+    if serde_json::from_str::<Value>(&out).is_ok() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn ch_len(c: char) -> usize {
+    c.len_utf8()
+}
+
+/// Hardened JSON formatter for a single `string="false"` DSML parameter value: guarantees valid
+/// JSON for Python literals (`True`/`False`/`None`, including nested objects/arrays), single-quoted
+/// strings, trailing commas, nested DSML syntax leakage, or bare unquoted strings. Leaves
+/// already-valid JSON unchanged.
+fn format_non_string_value_safe(v: &str) -> String {
+    let t = v.trim();
+    if serde_json::from_str::<Value>(t).is_ok() {
+        v.to_string()
+    } else if t == "True" {
+        "true".to_string()
+    } else if t == "False" {
+        "false".to_string()
+    } else if t == "None" || t.is_empty() {
+        "null".to_string()
+    } else if let Some(repaired) = repair_non_string_json(t) {
+        repaired
+    } else {
+        to_json(&Value::String(v.to_string()))
+    }
+}
+
 /// encoding.py decode_dsml_to_arguments: rebuild a JSON arguments string from DSML parameters.
 fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     let parts: Vec<String> = args
         .iter()
         .map(|(k, v, is_str)| {
-            let value = if is_str == "true" { to_json(&Value::String(v.clone())) } else { v.clone() };
+            let value = if is_str == "true" {
+                to_json(&Value::String(v.clone()))
+            } else {
+                format_non_string_value_safe(v)
+            };
             format!("{}: {}", to_json(&Value::String(k.clone())), value)
         })
         .collect();
@@ -990,6 +1171,26 @@ fn match_tool_name(s: &str) -> Option<String> {
     None
 }
 
+/// Match the parameter header `^ name="(.*?)" string="(true|false)">` and return
+/// `(name, flag, header_byte_len)`. Used to recover a `string="false"` parameter when the model
+/// omits `</｜DSML｜ parameter>` right before `</｜DSML｜ invoke>`.
+fn parse_param_header(s: &str) -> Option<(String, String, usize)> {
+    let rest = s.strip_prefix(" name=\"")?;
+    let mut from = 0;
+    while let Some(p) = rest[from..].find("\" string=\"") {
+        let name_end = from + p;
+        let after = &rest[name_end + 10..];
+        for flag in ["true", "false"] {
+            if let Some(after_flag) = after.strip_prefix(flag).and_then(|x| x.strip_prefix("\">")) {
+                let hdr_len = s.len() - after_flag.len();
+                return Some((rest[..name_end].to_string(), flag.to_string(), hdr_len));
+            }
+        }
+        from = name_end + 1;
+    }
+    None
+}
+
 /// `^ name="(.*?)" string="(true|false)">(.*?)<$` with DOTALL.
 fn match_param(s: &str) -> Option<(String, String, String)> {
     let rest = s.strip_prefix(" name=\"")?;
@@ -1202,6 +1403,20 @@ impl StreamParser {
 
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
+    }
+
+    pub fn in_reasoning(&self) -> bool {
+        self.phase == Phase::Reasoning
+    }
+
+    /// Re-open the parser in post-thinking `Content`/`Raw` phase after a premature EOS right after
+    /// `</think>` (used by the empty-reply retry guard so a 1-shot KV-cached retry can resume).
+    pub fn reopen_after_premature_eos(&mut self) {
+        self.buf.clear();
+        self.pos = 0;
+        self.scan = 0;
+        self.saw_eos = false;
+        self.phase = if self.tools { Phase::Content } else { Phase::Raw };
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -1422,7 +1637,29 @@ impl StreamParser {
                     }
                     None => return,
                 },
-                Phase::Param => match self.find_stop(&[PARAM_END]) {
+                Phase::Param => match self.find_stop(&[PARAM_END, CALL_END]) {
+                    Some((p, s)) if s == CALL_END => {
+                        // Model omitted `</｜DSML｜ parameter>` right before `</｜DSML｜ invoke>` on a
+                        // `string="false"` arg: recover cleanly when the value parses/repairs as valid JSON
+                        // (never splits quoted `string="true"` text that might contain the closing tag).
+                        if let Some((pname, flag, hdr_len)) = parse_param_header(&self.buf[self.pos..p]) {
+                            let value = &self.buf[self.pos + hdr_len..p];
+                            let trimmed = value.trim();
+                            let valid_raw = flag != "true"
+                                && (serde_json::from_str::<Value>(trimmed).is_ok()
+                                    || matches!(trimmed, "True" | "False" | "None" | "")
+                                    || repair_non_string_json(trimmed).is_some());
+                            if valid_raw && !self.args.iter().any(|(k, _, _)| *k == pname) {
+                                self.args.push((pname, value.to_string(), flag));
+                                self.emit_call(out);
+                                self.consume(p + s.len());
+                                self.phase = Phase::ExpectCall;
+                                continue;
+                            }
+                        }
+                        self.fail(out);
+                        continue;
+                    }
                     Some((p, s)) => {
                         let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
                             self.fail(out);
@@ -1440,7 +1677,7 @@ impl StreamParser {
                     None => return,
                 },
                 Phase::AfterParam => {
-                    let stops = [PARAM_START, CALL_END];
+                    let stops = [PARAM_START, CALL_END, CALL_START, CALLS_END, EOS];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if &self.buf[self.pos..p] != ">\n" {
@@ -1451,10 +1688,35 @@ impl StreamParser {
                                 self.pos = p + s.len();
                                 self.scan = self.pos;
                                 self.phase = Phase::Param;
-                            } else {
+                            } else if s == CALL_END {
                                 self.emit_call(out);
                                 self.consume(p + s.len());
                                 self.phase = Phase::ExpectCall;
+                            } else if s == CALL_START {
+                                // Model omitted `</｜DSML｜ invoke>` before starting the next parallel call:
+                                // close the active call cleanly and parse the next invoke without leaking DSML.
+                                self.emit_call(out);
+                                self.consume(p);
+                                self.pos = s.len();
+                                self.scan = self.pos;
+                                self.phase = Phase::Name;
+                            } else if s == CALLS_END {
+                                // Model omitted `</｜DSML｜ invoke>` right before `</｜DSML｜ calls>`:
+                                // finish the call cleanly and consume the closing calls tag.
+                                self.emit_call(out);
+                                self.consume(p + s.len());
+                                self.phase = Phase::AfterCalls;
+                            } else {
+                                // EOS directly after `</｜DSML｜ parameter>`: recover the active call cleanly.
+                                if !self.name.is_empty() {
+                                    self.emit_call(out);
+                                }
+                                self.buf.clear();
+                                self.pos = 0;
+                                self.scan = 0;
+                                self.saw_eos = true;
+                                self.phase = Phase::Done;
+                                return;
                             }
                         }
                         None => {
@@ -1601,5 +1863,121 @@ mod tests {
         assert_eq!(calls, whole.tool_calls);
         assert_eq!(calls[0].1, "{\"path\": \"a.txt\", \"n\": 3}");
         assert!(p.saw_eos);
+    }
+
+    #[test]
+    fn nested_python_literals_and_dsml_leak_repair() {
+        let cases = [
+            (
+                r#"{"enabled": True, "filter": None, "tags": ['it\'s', "ok",], "flag": False,}"#,
+                json!({"enabled": true, "filter": null, "tags": ["it's", "ok"], "flag": false}),
+            ),
+            ("(10, 20, True)", json!([10, 20, true])),
+            (
+                r#"{"city" string="true">San Francisco, "units" string="false">2}"#,
+                json!({"city": "San Francisco", "units": 2}),
+            ),
+            ("plain text (not json)", json!("plain text (not json)")),
+        ];
+        for (raw, want) in cases {
+            let formatted = format_non_string_value_safe(raw);
+            let parsed: Value = serde_json::from_str(&formatted)
+                .unwrap_or_else(|e| panic!("invalid JSON for {raw:?} -> {formatted:?}: {e}"));
+            assert_eq!(parsed, want, "mismatch for raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_dsml_omitted_close_tags_recovery() {
+        let missing_invoke_before_calls =
+            "Plan.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\
+             <｜DSML｜ parameter name=\"q\" string=\"true\">rust</｜DSML｜ parameter>\n\
+             </｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let missing_invoke_between_parallel =
+            "Plan.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n\
+             <｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n\
+             <｜DSML｜ invoke name=\"get_weather\">\n\
+             <｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let missing_param_close =
+            "Plan.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"calc\">\n\
+             <｜DSML｜ parameter name=\"cfg\" string=\"false\">{\"a\": True, \"b\": [1, 2,]}\n\
+             </｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+
+        for step in [1usize, 2, 5, 999] {
+            let run = |text: &str| {
+                let mut sp = StreamParser::new(ThinkingMode::Thinking);
+                let mut out = Vec::new();
+                for ch in text.chars().collect::<Vec<_>>().chunks(step) {
+                    sp.push(&ch.iter().collect::<String>(), &mut out);
+                }
+                sp.finish(&mut out);
+                let calls: Vec<(String, String)> = out
+                    .iter()
+                    .filter_map(|d| match d {
+                        Delta::ToolCall(_, n, a) => Some((n.clone(), a.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let cont: String = out
+                    .iter()
+                    .filter_map(|d| match d {
+                        Delta::Content(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                (calls, cont)
+            };
+
+            let (c1, cont1) = run(missing_invoke_before_calls);
+            assert_eq!(c1, vec![("lookup".into(), "{\"q\": \"rust\"}".into())], "step={step}");
+            assert!(cont1.is_empty(), "DSML leaked (step={step}): {cont1:?}");
+
+            let (c2, cont2) = run(missing_invoke_between_parallel);
+            assert_eq!(
+                c2,
+                vec![
+                    ("get_weather".into(), "{\"city\": \"Paris\"}".into()),
+                    ("get_weather".into(), "{\"city\": \"Tokyo\"}".into()),
+                ],
+                "step={step}"
+            );
+            assert!(cont2.is_empty(), "DSML leaked (step={step}): {cont2:?}");
+
+            let (c3, cont3) = run(missing_param_close);
+            assert_eq!(c3.len(), 1, "missing_param_close step={step}");
+            assert_eq!(c3[0].0, "calc");
+            assert_eq!(
+                serde_json::from_str::<Value>(&c3[0].1).unwrap(),
+                json!({"cfg": {"a": true, "b": [1, 2]}})
+            );
+            assert!(cont3.is_empty(), "DSML leaked (step={step}): {cont3:?}");
+        }
+    }
+
+    #[test]
+    fn reopen_after_premature_eos_handoff() {
+        let mut sp = StreamParser::with_tools(ThinkingMode::Thinking, false);
+        let mut out = Vec::new();
+        sp.push("Long derivation...", &mut out);
+        sp.push(THINK_END, &mut out);
+        sp.push("\n", &mut out);
+        sp.push(EOS, &mut out);
+        assert!(sp.saw_eos);
+        assert!(!sp.in_reasoning());
+        sp.reopen_after_premature_eos();
+        assert!(!sp.saw_eos);
+        sp.push("The final answer is 42.", &mut out);
+        sp.push(EOS, &mut out);
+        sp.finish(&mut out);
+        assert!(sp.saw_eos);
+        let cont: String = out
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cont, "\nThe final answer is 42.");
     }
 }
